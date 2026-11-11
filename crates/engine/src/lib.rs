@@ -16,6 +16,7 @@ pub mod preview;
 pub mod qflux;
 pub mod quantize;
 pub mod sampler;
+pub mod t5stream;
 pub mod text;
 pub mod weights;
 

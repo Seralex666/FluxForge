@@ -3,6 +3,7 @@
 //! Tokenizer sind in die EXE eingebettet – keine Downloads nötig.
 
 use crate::lora::{self, KeyMapper, LoraFile};
+use crate::t5stream::StreamedT5;
 use crate::weights::PatchedSafetensors;
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor};
@@ -42,17 +43,32 @@ fn clip_config() -> clip::text_model::ClipTextConfig {
     }
 }
 
-/// T5 voll (GPU, bf16) oder quantisiert (GGUF, CPU, f32-Aktivierungen).
+/// T5 voll (GPU, bf16) oder als Q8 im Arbeitsspeicher, schichtweise auf `dev` gerechnet.
 enum T5Model {
     Full(t5::T5EncoderModel),
-    Quant(quantized_t5::T5EncoderModel),
+    Streamed { model: StreamedT5, dev: Device },
 }
 
+/// Mindestens so viel freier VRAM (zusätzlich zu einem Block), sonst rechnet T5 auf der CPU.
+const T5_GPU_RESERVE: usize = 256 << 20;
+
 impl T5Model {
-    fn forward(&mut self, ids: &Tensor) -> candle_core::Result<Tensor> {
+    fn forward(&mut self, ids: &[u32], dev: &Device) -> candle_core::Result<Tensor> {
         match self {
-            Self::Full(m) => m.forward(ids),
-            Self::Quant(m) => m.forward(ids),
+            Self::Full(m) => m.forward(&Tensor::new(ids, dev)?.unsqueeze(0)?),
+            Self::Streamed { model, dev } => {
+                let target = match crate::gpu::mem_info(dev) {
+                    Some((free, _)) if free > model.block_bytes() + T5_GPU_RESERVE => dev.clone(),
+                    Some(_) => {
+                        log::warn!("Zu wenig VRAM für T5-Blöcke – rechne T5 auf der CPU");
+                        Device::Cpu
+                    }
+                    None => dev.clone(),
+                };
+                let out = model.forward(ids, &target)?.to_device(&Device::Cpu);
+                crate::gpu::release(&target);
+                out
+            }
         }
     }
 }
@@ -80,8 +96,9 @@ pub struct Conditioning {
 pub const T5_PROBE: &str = "encoder.block.0.layer.0.SelfAttention.q.weight";
 
 impl TextEncoders {
-    /// `t5_gguf`: quantisierter T5 (aus dem Cache) – dann laufen T5 und CLIP auf der CPU
-    /// in f32 und bleiben im Arbeitsspeicher; `dtype`/`device` gelten nur ohne GGUF.
+    /// `t5_gguf`: quantisierter T5 (aus dem Cache) – dann bleiben T5 und CLIP im
+    /// Arbeitsspeicher: T5 wird Block für Block auf `device` gerechnet (GPU: ~1 s),
+    /// CLIP-L auf der CPU. Ohne GGUF wird alles in `dtype` auf `device` geladen.
     pub fn load(
         t5_path: &Path,
         clip_path: &Path,
@@ -90,6 +107,7 @@ impl TextEncoders {
         device: &Device,
         t5_gguf: Option<&Path>,
     ) -> Result<Self> {
+        let t5_device = device.clone();
         let (dtype, device) = if t5_gguf.is_some() {
             (DType::F32, &Device::Cpu)
         } else {
@@ -97,13 +115,12 @@ impl TextEncoders {
         };
         let t5 = match t5_gguf {
             Some(g) => {
-                let vb =
-                    candle_transformers::quantized_var_builder::VarBuilder::from_gguf(g, device)
-                        .with_context(|| format!("T5-GGUF laden: {}", g.display()))?;
                 let cfg: quantized_t5::Config = serde_json::from_str(T5_CONFIG)?;
-                T5Model::Quant(
-                    quantized_t5::T5EncoderModel::load(vb, &cfg).context("T5 (Q8) aufbauen")?,
-                )
+                T5Model::Streamed {
+                    model: StreamedT5::load(g, T5_CONFIG, cfg.feed_forward_proj.activation)
+                        .context("T5 (Q8) laden")?,
+                    dev: t5_device,
+                }
             }
             None => {
                 let t5_st =
@@ -162,8 +179,7 @@ impl TextEncoders {
             ids.push(1); // </s>
         }
         ids.resize(t5_max, 0);
-        let t5_in = Tensor::new(ids.as_slice(), &self.device)?.unsqueeze(0)?;
-        let t5_emb = self.t5.forward(&t5_in)?;
+        let t5_emb = self.t5.forward(&ids, &self.device)?;
 
         // CLIP-L: nur echte Tokens (Ausgabe am EOS-Token, kausale Maske ⇒ Padding egal).
         let mut cids = self
@@ -265,6 +281,17 @@ mod tests {
                 / a.sqr()?.mean_all()?.to_scalar::<f32>()?)
             .sqrt();
             assert!(rel < max_rel, "T5 {qt:?} weicht ab: {rel}");
+            // Schichtweise Variante (hier auf der CPU) muss exakt wie candles T5 rechnen.
+            let streamed = crate::t5stream::StreamedT5::load(
+                &gguf,
+                cfg_json,
+                qcfg.feed_forward_proj.activation,
+            )?;
+            let c = streamed.forward(&[5, 17, 42, 1, 0, 0, 0, 0], &dev)?;
+            let rel_s = ((&b - &c)?.sqr()?.mean_all()?.to_scalar::<f32>()?
+                / b.sqr()?.mean_all()?.to_scalar::<f32>()?)
+            .sqrt();
+            assert!(rel_s < 1e-5, "StreamedT5 {qt:?} weicht ab: {rel_s}");
         }
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

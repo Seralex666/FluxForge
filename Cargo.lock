@@ -1644,6 +1644,7 @@ dependencies = [
  "rand",
  "rand_chacha",
  "rand_distr",
+ "serde",
  "serde_json",
  "tokenizers 0.22.2",
 ]
