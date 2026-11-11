@@ -7,7 +7,7 @@ use crate::weights::PatchedSafetensors;
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::VarBuilder;
-use candle_transformers::models::{clip, t5};
+use candle_transformers::models::{clip, quantized_t5, t5};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -42,8 +42,23 @@ fn clip_config() -> clip::text_model::ClipTextConfig {
     }
 }
 
+/// T5 voll (GPU, bf16) oder quantisiert (GGUF, CPU, f32-Aktivierungen).
+enum T5Model {
+    Full(t5::T5EncoderModel),
+    Quant(quantized_t5::T5EncoderModel),
+}
+
+impl T5Model {
+    fn forward(&mut self, ids: &Tensor) -> candle_core::Result<Tensor> {
+        match self {
+            Self::Full(m) => m.forward(ids),
+            Self::Quant(m) => m.forward(ids),
+        }
+    }
+}
+
 pub struct TextEncoders {
-    t5: t5::T5EncoderModel,
+    t5: T5Model,
     clip: clip::text_model::ClipTextTransformer,
     t5_tok: Tokenizer,
     clip_tok: Tokenizer,
@@ -61,20 +76,43 @@ pub struct Conditioning {
     pub t5_tokens: usize,
 }
 
+/// Tensor, an dem eine T5-Datei erkannt wird (auch für die Präfix-Erkennung).
+pub const T5_PROBE: &str = "encoder.block.0.layer.0.SelfAttention.q.weight";
+
 impl TextEncoders {
+    /// `t5_gguf`: quantisierter T5 (aus dem Cache) – dann laufen T5 und CLIP auf der CPU
+    /// in f32 und bleiben im Arbeitsspeicher; `dtype`/`device` gelten nur ohne GGUF.
     pub fn load(
         t5_path: &Path,
         clip_path: &Path,
         te_loras: &[(LoraFile, f32)],
         dtype: DType,
         device: &Device,
+        t5_gguf: Option<&Path>,
     ) -> Result<Self> {
-        let t5_st =
-            PatchedSafetensors::open(t5_path, "encoder.block.0.layer.0.SelfAttention.q.weight")
-                .context("T5-Encoder laden")?;
-        let t5_vb = VarBuilder::from_backend(Box::new(t5_st), dtype, device.clone());
-        let cfg: t5::Config = serde_json::from_str(T5_CONFIG)?;
-        let t5 = t5::T5EncoderModel::load(t5_vb, &cfg).context("T5-Encoder aufbauen")?;
+        let (dtype, device) = if t5_gguf.is_some() {
+            (DType::F32, &Device::Cpu)
+        } else {
+            (dtype, device)
+        };
+        let t5 = match t5_gguf {
+            Some(g) => {
+                let vb =
+                    candle_transformers::quantized_var_builder::VarBuilder::from_gguf(g, device)
+                        .with_context(|| format!("T5-GGUF laden: {}", g.display()))?;
+                let cfg: quantized_t5::Config = serde_json::from_str(T5_CONFIG)?;
+                T5Model::Quant(
+                    quantized_t5::T5EncoderModel::load(vb, &cfg).context("T5 (Q8) aufbauen")?,
+                )
+            }
+            None => {
+                let t5_st =
+                    PatchedSafetensors::open(t5_path, T5_PROBE).context("T5-Encoder laden")?;
+                let t5_vb = VarBuilder::from_backend(Box::new(t5_st), dtype, device.clone());
+                let cfg: t5::Config = serde_json::from_str(T5_CONFIG)?;
+                T5Model::Full(t5::T5EncoderModel::load(t5_vb, &cfg).context("T5-Encoder aufbauen")?)
+            }
+        };
 
         let mut clip_st =
             PatchedSafetensors::open(clip_path, "text_model.embeddings.token_embedding.weight")
@@ -169,6 +207,68 @@ impl TextEncoders {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Quantisierter T5 (Q8, CPU) muss praktisch dasselbe liefern wie der volle –
+    /// prüft Tensornamen, Präfixe und GGUF-Weg mit einem Mini-T5.
+    #[test]
+    fn quantized_t5_matches_full() -> Result<()> {
+        let cfg_json = r#"{
+          "vocab_size": 100, "d_model": 64, "d_kv": 16, "d_ff": 128,
+          "num_layers": 2, "num_decoder_layers": 2, "num_heads": 4,
+          "relative_attention_num_buckets": 32, "relative_attention_max_distance": 128,
+          "dropout_rate": 0.0, "layer_norm_epsilon": 1e-6, "initializer_factor": 1.0,
+          "feed_forward_proj": "gated-gelu", "tie_word_embeddings": false,
+          "is_encoder_decoder": true, "use_cache": false,
+          "pad_token_id": 0, "eos_token_id": 1, "decoder_start_token_id": 0
+        }"#;
+        let dev = Device::Cpu;
+        let dir = std::env::temp_dir().join(format!("ff-t5-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let st_path = dir.join("t5.safetensors");
+        let varmap = candle_nn::VarMap::new();
+        let cfg: t5::Config = serde_json::from_str(cfg_json)?;
+        let mut full =
+            t5::T5EncoderModel::load(VarBuilder::from_varmap(&varmap, DType::F32, &dev), &cfg)?;
+        // Init-Werte von VarMap sind teils 0 – alle Gewichte zufällig, Norm-Gewichte nahe 1.
+        for (name, var) in varmap.data().lock().expect("lock").iter() {
+            let t = var.as_tensor();
+            let r = Tensor::randn(0f32, 0.1, t.shape(), &dev)?;
+            let v = if name.contains("layer_norm") {
+                (r + 1.0)?
+            } else {
+                r
+            };
+            var.set(&v)?;
+        }
+        varmap.save(&st_path)?;
+
+        let st = PatchedSafetensors::open(&st_path, T5_PROBE)?;
+        let ids = Tensor::new(&[[5u32, 17, 42, 1, 0, 0, 0, 0]], &dev)?;
+        let a = full.forward(&ids)?;
+        use candle_core::quantized::GgmlDType;
+        // F32: Struktur/Namen exakt; Q8_0: Rundungsfehler (Zufallsgewichte, Mini-Modell).
+        for (qt, max_rel) in [(GgmlDType::F32, 1e-4f32), (GgmlDType::Q8_0, 0.06)] {
+            let gguf = dir.join(format!("t5-{qt:?}.gguf"));
+            crate::quantize::quantize_to_gguf(
+                &st,
+                crate::quantize::T5_PREFIXES,
+                qt,
+                &gguf,
+                &|_, _| {},
+            )?;
+            let qvb =
+                candle_transformers::quantized_var_builder::VarBuilder::from_gguf(&gguf, &dev)?;
+            let qcfg: quantized_t5::Config = serde_json::from_str(cfg_json)?;
+            let mut quant = quantized_t5::T5EncoderModel::load(qvb, &qcfg)?;
+            let b = quant.forward(&ids)?;
+            let rel = ((&a - &b)?.sqr()?.mean_all()?.to_scalar::<f32>()?
+                / a.sqr()?.mean_all()?.to_scalar::<f32>()?)
+            .sqrt();
+            assert!(rel < max_rel, "T5 {qt:?} weicht ab: {rel}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 
     #[test]
     fn embedded_tokenizers_work() {

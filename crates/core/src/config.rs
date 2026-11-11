@@ -151,6 +151,9 @@ pub struct PerformanceSettings {
     pub dtype: WeightDtype,
     /// Text-Encoder nach dem Encodieren aus dem VRAM entfernen (spart ~5–10 GB).
     pub offload_text_encoders: bool,
+    /// T5 (als Q8 quantisiert) und CLIP dauerhaft im Arbeitsspeicher auf der CPU rechnen.
+    /// FLUX bleibt dann auf der GPU – ein neuer Prompt kostet Sekunden statt Nachladen.
+    pub text_encoder_cpu: bool,
     /// VAE immer auf der CPU halten (spart ~0,3 GB, dekodiert langsamer).
     pub vae_on_cpu: bool,
     pub preview: PreviewMethod,
@@ -167,6 +170,7 @@ impl Default for PerformanceSettings {
             cuda_device: 0,
             dtype: WeightDtype::Bf16,
             offload_text_encoders: true,
+            text_encoder_cpu: true,
             vae_on_cpu: false,
             preview: PreviewMethod::Approx,
             preview_every: 1,

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Tensoren, die zum FLUX-Transformer gehören (Checkpoints können VAE/TE enthalten).
-const FLUX_PREFIXES: &[&str] = &[
+pub const FLUX_PREFIXES: &[&str] = &[
     "double_blocks.",
     "single_blocks.",
     "img_in.",
@@ -28,6 +28,19 @@ const FLUX_PREFIXES: &[&str] = &[
     "guidance_in.",
     "final_layer.",
 ];
+
+/// Tensoren des T5-Encoders (Decoder-Teile in Komplettdateien werden ignoriert).
+pub const T5_PREFIXES: &[&str] = &["shared.", "encoder."];
+
+/// GGUF-Name eines Tensors. Einige T5-Dateien speichern die Token-Einbettung nur als
+/// `encoder.embed_tokens.weight`; candles quantisierter T5 erwartet `shared.weight`.
+fn gguf_name(name: &str, all: &[String]) -> String {
+    if name == "encoder.embed_tokens.weight" && !all.iter().any(|n| n == "shared.weight") {
+        "shared.weight".to_string()
+    } else {
+        name.to_string()
+    }
+}
 
 pub fn ggml_type(q: FluxQuant) -> Option<GgmlDType> {
     match q {
@@ -71,10 +84,11 @@ pub fn cache_file(cache_dir: &Path, model: &Path, lora_key: &str, q: GgmlDType) 
     cache_dir.join(format!("{stem}-{:016x}-{q:?}.gguf", h.finish()))
 }
 
-/// Quantisiert alle FLUX-Tensoren parallel und schreibt eine GGUF-Datei.
+/// Quantisiert alle Tensoren mit einem der `prefixes` parallel und schreibt eine GGUF-Datei.
 /// `progress(fertig, gesamt)` wird regelmäßig aufgerufen.
 pub fn quantize_to_gguf(
     st: &PatchedSafetensors,
+    prefixes: &[&str],
     target: GgmlDType,
     out: &Path,
     progress: &(dyn Fn(usize, usize) + Sync),
@@ -82,11 +96,11 @@ pub fn quantize_to_gguf(
     let mut names: Vec<String> = st
         .names()
         .into_iter()
-        .filter(|n| FLUX_PREFIXES.iter().any(|p| n.starts_with(p)))
+        .filter(|n| prefixes.iter().any(|p| n.starts_with(p)))
         .filter(|n| !n.ends_with(".scale_weight") && !n.ends_with(".scale_input"))
         .collect();
     names.sort();
-    anyhow::ensure!(!names.is_empty(), "keine FLUX-Tensoren gefunden");
+    anyhow::ensure!(!names.is_empty(), "keine passenden Tensoren gefunden");
 
     let total = names.len();
     let next = AtomicUsize::new(0);
@@ -145,8 +159,12 @@ pub fn quantize_to_gguf(
         let mut f = std::io::BufWriter::new(
             std::fs::File::create(&tmp).with_context(|| format!("{}", tmp.display()))?,
         );
-        let pairs: Vec<(&str, &QTensor)> =
-            names.iter().map(|n| n.as_str()).zip(qs.iter()).collect();
+        let out_names: Vec<String> = names.iter().map(|n| gguf_name(n, &names)).collect();
+        let pairs: Vec<(&str, &QTensor)> = out_names
+            .iter()
+            .map(|n| n.as_str())
+            .zip(qs.iter())
+            .collect();
         gguf_file::write(&mut f, &[], &pairs)?;
         std::io::Write::flush(&mut f)?;
     }

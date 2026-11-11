@@ -208,7 +208,7 @@ impl Engine {
         } else {
             None
         };
-        if self.perf.offload_text_encoders && self.text.is_some() {
+        if self.perf.offload_text_encoders && !self.perf.text_encoder_cpu && self.text.is_some() {
             self.text = None;
             gpu::release(&self.device);
             emit(Event::Status(format!(
@@ -312,14 +312,15 @@ impl Engine {
         }
         let t5 = req(&self.paths.t5, "T5-Encoder")?;
         let clip = req(&self.paths.clip_l, "CLIP-L")?;
-        let text_key = format!("{}|{}|{te_key}", t5.display(), clip.display());
+        let te_cpu = self.perf.text_encoder_cpu;
+        let text_key = format!("{}|{}|{te_key}|{te_cpu}", t5.display(), clip.display());
         if self
             .text
             .as_ref()
             .map(|t| t.key != text_key)
             .unwrap_or(true)
         {
-            if self.perf.offload_text_encoders && self.flux.is_some() {
+            if !te_cpu && self.perf.offload_text_encoders && self.flux.is_some() {
                 // 12-GB-Karten: T5 (~9 GB) und FLUX passen nicht gleichzeitig in den VRAM.
                 self.flux = None;
                 emit(Event::Status(
@@ -328,21 +329,47 @@ impl Engine {
             }
             self.text = None;
             gpu::release(&self.device);
-            emit(Event::Status("Lade Text-Encoder (T5-XXL + CLIP-L)…".into()));
+            let t5_gguf = if te_cpu {
+                Some(self.ensure_t5_gguf(&t5, emit)?)
+            } else {
+                None
+            };
+            emit(Event::Status(if te_cpu {
+                "Lade Text-Encoder in den Arbeitsspeicher (T5-XXL Q8 + CLIP-L, CPU)…".into()
+            } else {
+                "Lade Text-Encoder (T5-XXL + CLIP-L)…".into()
+            }));
+            let t = Instant::now();
             let files: Vec<(lora::LoraFile, f32)> = te_loras
                 .iter()
                 .map(|l| Ok((lora::LoraFile::load(&l.path)?, l.te_weight)))
                 .collect::<Result<_>>()?;
-            let enc = text::TextEncoders::load(&t5, &clip, &files, self.dtype, &self.device)?;
+            let enc = text::TextEncoders::load(
+                &t5,
+                &clip,
+                &files,
+                self.dtype,
+                &self.device,
+                t5_gguf.as_deref(),
+            )?;
             self.text = Some(LoadedText { key: text_key, enc });
+            emit(Event::Status(format!(
+                "Text-Encoder geladen in {:.1} s",
+                t.elapsed().as_secs_f64()
+            )));
         }
         emit(Event::Status("Encodiere Prompt…".into()));
+        let t = Instant::now();
         let c = self
             .text
             .as_mut()
             .expect("gerade geladen")
             .enc
             .encode(prompt, t5_max)?;
+        emit(Event::Status(format!(
+            "Prompt encodiert in {:.1} s",
+            t.elapsed().as_secs_f64()
+        )));
         if self.cond_cache.len() > 16 {
             self.cond_cache.clear();
         }
@@ -434,29 +461,7 @@ impl Engine {
                 emit(Event::Status(format!(
                     "Quantisiere FLUX nach {q:?} (einmalig für dieses Modell + LoRA-Set)…"
                 )));
-                let t = Instant::now();
-                let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
-                let res = std::thread::scope(|s| {
-                    let st = &st;
-                    let file = &file;
-                    let h = s.spawn(move || {
-                        let cb = move |d: usize, n: usize| {
-                            let _ = tx.send((d, n));
-                        };
-                        quantize::quantize_to_gguf(st, q, file, &cb)
-                    });
-                    for (d, n) in rx {
-                        emit(Event::Status(format!("Quantisiere FLUX: {d}/{n} Tensoren")));
-                    }
-                    h.join()
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Quantisierung abgestürzt")))
-                });
-                res?;
-                emit(Event::Status(format!(
-                    "Quantisiert in {:.0} s → {}",
-                    t.elapsed().as_secs_f64(),
-                    file.display()
-                )));
+                quantize_with_progress(&st, quantize::FLUX_PREFIXES, q, &file, "FLUX", emit)?;
                 quantize::prune_cache(&cache_dir, self.perf.cache_keep);
             }
             drop(st);
@@ -480,6 +485,22 @@ impl Engine {
             model: FluxModel::Full(model),
             in_dtype: self.dtype,
         })
+    }
+
+    /// T5 einmalig als Q8_0-GGUF in den Cache schreiben (Unterordner `text`) und den Pfad liefern.
+    fn ensure_t5_gguf(&self, t5: &Path, emit: &mut dyn FnMut(Event)) -> Result<PathBuf> {
+        let q = candle_core::quantized::GgmlDType::Q8_0;
+        let file = quantize::cache_file(&self.cache_dir().join("text"), t5, "", q);
+        if !file.exists() {
+            emit(Event::Status(
+                "Quantisiere T5 nach Q8 (einmalig, danach bleibt er im Arbeitsspeicher)…".into(),
+            ));
+            let st = weights::PatchedSafetensors::open(t5, text::T5_PROBE)
+                .context("T5-Encoder laden")?;
+            quantize_with_progress(&st, quantize::T5_PREFIXES, q, &file, "T5", emit)?;
+            quantize::prune_cache(&file.parent().map(Path::to_path_buf).unwrap_or_default(), 2);
+        }
+        Ok(file)
     }
 
     /// Rechen-dtype des quantisierten Modells: auf der GPU wie eingestellt (bf16),
@@ -550,9 +571,10 @@ impl Engine {
         let ids = img_ids(lh, lw, b, dev)?;
         let in_dt = flux.in_dtype;
         let prep = |c: &Conditioning| -> Result<(Tensor, Tensor, Tensor)> {
-            let txt = c.t5.to_dtype(in_dt)?.repeat((b, 1, 1))?;
+            // Conditioning kann von der CPU kommen (Text-Encoder im Arbeitsspeicher).
+            let txt = c.t5.to_device(dev)?.to_dtype(in_dt)?.repeat((b, 1, 1))?;
             let txt_ids = Tensor::zeros((b, txt.dim(1)?, 3), in_dt, dev)?;
-            let vec = c.pooled.to_dtype(in_dt)?.repeat((b, 1))?;
+            let vec = c.pooled.to_device(dev)?.to_dtype(in_dt)?.repeat((b, 1))?;
             Ok((txt, txt_ids, vec))
         };
         let (txt, txt_ids, vec) = prep(pos)?;
@@ -649,6 +671,40 @@ impl Engine {
         }
         Ok((images, stopped))
     }
+}
+
+/// Quantisiert in einem Hintergrund-Thread und meldet den Fortschritt als Status.
+fn quantize_with_progress(
+    st: &weights::PatchedSafetensors,
+    prefixes: &[&str],
+    q: candle_core::quantized::GgmlDType,
+    file: &Path,
+    label: &str,
+    emit: &mut dyn FnMut(Event),
+) -> Result<()> {
+    let t = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
+    std::thread::scope(|s| {
+        let h = s.spawn(move || {
+            let cb = move |d: usize, n: usize| {
+                let _ = tx.send((d, n));
+            };
+            quantize::quantize_to_gguf(st, prefixes, q, file, &cb)
+        });
+        for (d, n) in rx {
+            emit(Event::Status(format!(
+                "Quantisiere {label}: {d}/{n} Tensoren"
+            )));
+        }
+        h.join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Quantisierung abgestürzt")))
+    })?;
+    emit(Event::Status(format!(
+        "{label} quantisiert in {:.0} s → {}",
+        t.elapsed().as_secs_f64(),
+        file.display()
+    )));
+    Ok(())
 }
 
 /// VAE-Dekodierung; gekachelt, wenn der freie VRAM für das ganze Bild nicht reicht
@@ -894,7 +950,7 @@ mod e2e {
             (candle_core::quantized::GgmlDType::Q6K, 0.15),
         ] {
             let gguf = dir.join(format!("tiny_{qt:?}.gguf"));
-            quantize::quantize_to_gguf(&st, qt, &gguf, &|_, _| {})?;
+            quantize::quantize_to_gguf(&st, quantize::FLUX_PREFIXES, qt, &gguf, &|_, _| {})?;
             let qvb =
                 candle_transformers::quantized_var_builder::VarBuilder::from_gguf(&gguf, &dev)?;
             qmodels.push((qflux::Flux::new(&tiny_cfg(), DType::F32, qvb)?, max_rel));

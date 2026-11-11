@@ -1233,8 +1233,18 @@ impl App {
                     .changed();
                 apply_engine |= ui.add(egui::DragValue::new(&mut pf.cuda_device).range(0..=7).prefix("CUDA-Gerät ")).changed();
                 apply_engine |= ui
-                    .checkbox(&mut pf.offload_text_encoders, "Text-Encoder nach dem Encodieren entladen (spart ~9 GB VRAM)")
+                    .checkbox(&mut pf.text_encoder_cpu, "Text-Encoder im Arbeitsspeicher (CPU, T5 als Q8)")
+                    .on_hover_text(
+                        "T5-XXL (einmalig als Q8 quantisiert, ~5 GB RAM) und CLIP-L laufen auf der CPU und bleiben \
+                         geladen. FLUX bleibt dadurch dauerhaft auf der Grafikkarte: ein neuer Prompt kostet ein paar \
+                         Sekunden statt T5 und FLUX neu zu laden. Empfohlen für Karten mit 12–16 GB.",
+                    )
                     .changed();
+                ui.add_enabled_ui(!pf.text_encoder_cpu, |ui| {
+                    apply_engine |= ui
+                        .checkbox(&mut pf.offload_text_encoders, "Text-Encoder nach dem Encodieren entladen (spart ~9 GB VRAM)")
+                        .changed();
+                });
                 apply_engine |= ui.checkbox(&mut pf.vae_on_cpu, "VAE auf der CPU (spart VRAM, langsamer)").changed();
                 ui.horizontal(|ui| {
                     ui.label("Live-Vorschau:");
