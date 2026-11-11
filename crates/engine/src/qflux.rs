@@ -149,9 +149,10 @@ fn linear(in_dim: usize, out_dim: usize, dt: DType, vb: VarBuilder) -> Result<Li
 
 /// Attention in Kopf-Gruppen statt alles auf einmal: die volle (Köpfe × N × N)-Matrix
 /// wäre bei 1 MP ≈ 2 GB pro Bild und sprengt 12-GB-Karten.
+/// q ist bereits mit 1/√d skaliert. Auf der GPU in f16 (cuBLAS ist auf Ampere-GeForce
+/// in f16 ~1,7× schneller als in bf16; q/k sind normiert, Softmax-Gewichte ≤ 1 –
+/// kein Überlaufrisiko), Akkumulation in f32.
 fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
-    let dim = q.dim(D::Minus1)?;
-    let scale_factor = 1.0 / (dim as f64).sqrt();
     let mut batch_dims = q.dims().to_vec();
     batch_dims.pop();
     batch_dims.pop();
@@ -169,7 +170,7 @@ fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Te
         let qc = q.narrow(0, start, len)?;
         let kc = k.narrow(0, start, len)?;
         let vc = v.narrow(0, start, len)?;
-        let w = (qc.matmul(&kc.t()?)? * scale_factor)?;
+        let w = qc.matmul(&kc.t()?)?;
         outs.push(candle_nn::ops::softmax_last_dim(&w)?.matmul(&vc)?);
         start += len;
     }
@@ -200,18 +201,31 @@ impl Rope {
         Ok(Self { cos, sin })
     }
 
-    /// Wie im BFL-Original in f32 rechnen, dann zurück in die Rechen-dtype.
+    /// Wie im BFL-Original in f32 rechnen; Ergebnis in f32.
     fn apply(&self, x: &Tensor) -> Result<Tensor> {
-        let dt = x.dtype();
         let x = x.to_dtype(DType::F32)?.contiguous()?;
-        candle_nn::rotary_emb::rope_i(&x, &self.cos, &self.sin)?.to_dtype(dt)
+        candle_nn::rotary_emb::rope_i(&x, &self.cos, &self.sin)
     }
 }
 
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor, pe: &Rope) -> Result<Tensor> {
     let dev = q.device();
-    let (q, k) = prof::time(prof::ROPE, dev, || Ok((pe.apply(q)?, pe.apply(k)?)))?;
-    let x = prof::time(prof::ATTN, dev, || scaled_dot_product_attention(&q, &k, v))?;
+    let out_dt = q.dtype();
+    let att_dt = if dev.is_cuda() && out_dt != DType::F32 {
+        DType::F16
+    } else {
+        out_dt
+    };
+    let scale = 1.0 / (q.dim(D::Minus1)? as f64).sqrt();
+    let (q, k) = prof::time(prof::ROPE, dev, || {
+        Ok((
+            (pe.apply(q)? * scale)?.to_dtype(att_dt)?,
+            pe.apply(k)?.to_dtype(att_dt)?,
+        ))
+    })?;
+    let x = prof::time(prof::ATTN, dev, || {
+        scaled_dot_product_attention(&q, &k, &v.to_dtype(att_dt)?.contiguous()?)?.to_dtype(out_dt)
+    })?;
     x.transpose(1, 2)?.flatten_from(2)
 }
 
@@ -401,11 +415,18 @@ impl SelfAttention {
         let qkv = xs.apply(&self.qkv)?;
         let (b, l, _khd) = qkv.dims3()?;
         let qkv = qkv.reshape((b, l, 3, self.num_heads, ()))?;
-        let q = qkv.i((.., .., 0))?.transpose(1, 2)?;
-        let k = qkv.i((.., .., 1))?.transpose(1, 2)?;
+        // Norm vor dem Transponieren auf zusammenhängenden Daten: so nimmt candle den
+        // fusionierten RmsNorm-Kernel statt ~9 Einzeloperationen.
+        let q = qkv
+            .i((.., .., 0))?
+            .contiguous()?
+            .apply(&self.norm.query_norm)?;
+        let k = qkv
+            .i((.., .., 1))?
+            .contiguous()?
+            .apply(&self.norm.key_norm)?;
         let v = qkv.i((.., .., 2))?.transpose(1, 2)?;
-        let q = q.apply(&self.norm.query_norm)?;
-        let k = k.apply(&self.norm.key_norm)?;
+        let (q, k) = (q.transpose(1, 2)?, k.transpose(1, 2)?);
         Ok((q, k, v))
     }
 
@@ -566,12 +587,17 @@ impl SingleStreamBlock {
         let qkv = x_mod.narrow(D::Minus1, 0, 3 * self.h_sz)?;
         let (b, l, _khd) = qkv.dims3()?;
         let qkv = qkv.reshape((b, l, 3, self.num_heads, ()))?;
-        let q = qkv.i((.., .., 0))?.transpose(1, 2)?;
-        let k = qkv.i((.., .., 1))?.transpose(1, 2)?;
+        let q = qkv
+            .i((.., .., 0))?
+            .contiguous()?
+            .apply(&self.norm.query_norm)?;
+        let k = qkv
+            .i((.., .., 1))?
+            .contiguous()?
+            .apply(&self.norm.key_norm)?;
         let v = qkv.i((.., .., 2))?.transpose(1, 2)?;
+        let (q, k) = (q.transpose(1, 2)?, k.transpose(1, 2)?);
         let mlp = x_mod.narrow(D::Minus1, 3 * self.h_sz, self.mlp_sz)?;
-        let q = q.apply(&self.norm.query_norm)?;
-        let k = k.apply(&self.norm.key_norm)?;
         let attn = attention(&q, &k, &v, pe)?;
         let output = Tensor::cat(&[attn, mlp.gelu()?], 2)?.apply(&self.linear2)?;
         xs + mod_.gate(&output)
