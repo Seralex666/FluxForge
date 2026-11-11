@@ -14,14 +14,46 @@ pub struct AspectRatio {
 
 /// Gängige Verhältnisse (Querformat; Hochformat per Tausch).
 pub const PRESETS: &[AspectRatio] = &[
-    AspectRatio { w: 1, h: 1, name: "Quadrat" },
-    AspectRatio { w: 5, h: 4, name: "Foto klein" },
-    AspectRatio { w: 4, h: 3, name: "Klassisch" },
-    AspectRatio { w: 3, h: 2, name: "Kleinbild" },
-    AspectRatio { w: 16, h: 10, name: "Monitor" },
-    AspectRatio { w: 16, h: 9, name: "Video" },
-    AspectRatio { w: 2, h: 1, name: "Panorama" },
-    AspectRatio { w: 21, h: 9, name: "Kino" },
+    AspectRatio {
+        w: 1,
+        h: 1,
+        name: "Quadrat",
+    },
+    AspectRatio {
+        w: 5,
+        h: 4,
+        name: "Foto klein",
+    },
+    AspectRatio {
+        w: 4,
+        h: 3,
+        name: "Klassisch",
+    },
+    AspectRatio {
+        w: 3,
+        h: 2,
+        name: "Kleinbild",
+    },
+    AspectRatio {
+        w: 16,
+        h: 10,
+        name: "Monitor",
+    },
+    AspectRatio {
+        w: 16,
+        h: 9,
+        name: "Video",
+    },
+    AspectRatio {
+        w: 2,
+        h: 1,
+        name: "Panorama",
+    },
+    AspectRatio {
+        w: 21,
+        h: 9,
+        name: "Kino",
+    },
 ];
 
 /// Zielgrößen in Megapixel.
@@ -34,7 +66,11 @@ pub const MEGAPIXEL_PRESETS: &[(f32, &str)] = &[
 
 /// Berechnet Breite/Höhe für ein Verhältnis und eine Pixelzahl (Vielfache von 16).
 pub fn size_for(ratio_w: u32, ratio_h: u32, megapixels: f32, portrait: bool) -> (u32, u32) {
-    let (rw, rh) = if portrait { (ratio_h, ratio_w) } else { (ratio_w, ratio_h) };
+    let (rw, rh) = if portrait {
+        (ratio_h, ratio_w)
+    } else {
+        (ratio_w, ratio_h)
+    };
     let px = megapixels.max(0.05) as f64 * 1024.0 * 1024.0;
     let ar = rw as f64 / rh as f64;
     let h = (px / ar).sqrt();
@@ -81,6 +117,8 @@ mod tests {
 
     #[test]
     fn describe_forge_default() {
-        assert!(describe(896, 1152).starts_with("≈ 4:5") || describe(896, 1152).starts_with("≈ 3:4"));
+        assert!(
+            describe(896, 1152).starts_with("≈ 4:5") || describe(896, 1152).starts_with("≈ 3:4")
+        );
     }
 }

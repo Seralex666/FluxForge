@@ -38,7 +38,9 @@ impl SamplerKind {
     }
 
     pub fn from_label(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.label().eq_ignore_ascii_case(s.trim()))
+        Self::ALL
+            .into_iter()
+            .find(|k| k.label().eq_ignore_ascii_case(s.trim()))
     }
 
     /// Modellaufrufe pro Schritt (für Zeitschätzung).
@@ -95,27 +97,24 @@ impl SchedulerKind {
     }
 
     pub fn from_label(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.label().eq_ignore_ascii_case(s.trim()))
+        Self::ALL
+            .into_iter()
+            .find(|k| k.label().eq_ignore_ascii_case(s.trim()))
     }
 }
 
 /// Wie der Zeitschritt-Shift (μ) bestimmt wird.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub enum ShiftMode {
     /// Wie Forge: μ fest 1,15 (berechnet für seq_len 4096 = 1024²),
     /// unabhängig von der Bildgröße. Entspricht Shift ≈ 3,16.
+    #[default]
     ForgeFixed,
     /// Wie die Referenz von Black Forest Labs / diffusers: μ wächst linear
     /// mit der Pixelzahl (0,5 bei 256 Tokens … 1,15 bei 4096 Tokens).
     Dynamic,
     /// Eigener Shift-Wert (exp(μ)). 1,0 = kein Shift.
     Manual(f64),
-}
-
-impl Default for ShiftMode {
-    fn default() -> Self {
-        ShiftMode::ForgeFixed
-    }
 }
 
 /// Vollständige Beschreibung eines Generierungsauftrags.
@@ -248,7 +247,13 @@ mod tests {
 
     #[test]
     fn sanitize_snaps_to_16() {
-        let p = GenerationParams { width: 1000, height: 9999, steps: 0, ..Default::default() }.sanitized();
+        let p = GenerationParams {
+            width: 1000,
+            height: 9999,
+            steps: 0,
+            ..Default::default()
+        }
+        .sanitized();
         assert_eq!(p.width, 1008);
         assert_eq!(p.height, 2048);
         assert_eq!(p.steps, 1);

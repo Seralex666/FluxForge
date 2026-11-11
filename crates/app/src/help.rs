@@ -1,0 +1,60 @@
+//! Tooltip-Texte für jeden Regler (Kurzfassung von docs/PARAMETER.md).
+
+pub const PROMPT: &str = "Beschreibung des Bildes. FLUX versteht ganze Sätze (T5-XXL).\n\
+Text im Bild in Anführungszeichen: a sign that says \"OPEN\".\n\
+LoRAs: <lora:name:0.8> – wird vor dem Encodieren entfernt.\n\
+(wort:1.3)-Gewichtung hat bei FLUX kaum Wirkung.";
+
+pub const NEGATIVE: &str = "Wirkt NUR wenn CFG Scale > 1 (sonst übersprungen, wie in Forge).\n\
+Dann verdoppelt sich die Rechenzeit pro Schritt.";
+
+pub const SIZE: &str = "FLUX ist auf ~1 Megapixel trainiert; gut von 0,5 bis 2 MP.\n\
+Kanten müssen durch 16 teilbar sein (wird automatisch gerundet).\n\
+Forge-Standard: 896 × 1152.";
+
+pub const STEPS: &str = "Anzahl Sampling-Schritte (Modellaufrufe bei Euler).\n\
+20 = Forge-Standard · 15 Entwurf · 25–30 Final · >40 kaum sichtbarer Gewinn.";
+
+pub const SAMPLER: &str = "Euler – Standard, deterministisch, 1 Aufruf/Schritt\n\
+Euler a – neues Rauschen pro Schritt, weicher; Eta regelt die Menge\n\
+Heun – 2. Ordnung, 2 Aufrufe/Schritt (doppelte Zeit), sauber bei wenig Schritten\n\
+DPM++ 2M – 2. Ordnung, 1 Aufruf/Schritt, oft schärfer";
+
+pub const SCHEDULER: &str = "Verteilung der Schritte auf die Rauschstufen σ.\n\
+Simple – Forge-Standard, gleichmäßig über geshiftete Zeit\n\
+Normal – linear in σ (Shift wirkt kaum) → mehr Komposition\n\
+SGM Uniform – wie Normal ohne letzten Punkt\n\
+Beta – dicht an Anfang und Ende; gut mit DPM++ 2M\n\
+Karras – viele kleine Schritte am Ende → Mikrodetails\n\
+KL Optimal – experimentell";
+
+pub const DCFG: &str = "Distilled CFG Scale – DIE Guidance von FLUX.1-dev (kostet keine Zeit).\n\
+2,0–2,5 natürlich/fotorealistisch · 3,5 Standard · 4–6 mehr Prompt-Treue, mehr Kontrast.\n\
+Zu hoch → übersättigt, „Plastik“-Haut.";
+
+pub const CFG: &str = "Echte CFG (zweiter Durchlauf mit Negativ-Prompt).\n\
+1 = aus (Forge-Standard für FLUX, doppelt so schnell).\n\
+>1 nur wenn der Negativ-Prompt wirken soll: dann 1,5–3 und Distilled CFG auf ~1–2 senken.";
+
+pub const SEED: &str = "Startwert des Rauschens. -1 = zufällig.\n\
+Jedes weitere Bild eines Auftrags bekommt Seed + 1, + 2, …\n\
+Hinweis: Rauschen ist plattformunabhängig, aber nicht bit-gleich mit Forge.";
+
+pub const BATCH_COUNT: &str = "Durchläufe nacheinander. VRAM bleibt konstant.";
+pub const BATCH_SIZE: &str =
+    "Bilder gleichzeitig pro Durchlauf. Braucht pro Bild zusätzlichen VRAM.\n\
+Bei FLUX meist 1 lassen und Batch count erhöhen.";
+
+pub const SHIFT: &str = "Verschiebt die Schritte Richtung hohes Rauschen (mehr Komposition).\n\
+Forge (fest): μ = 1,15 für jede Größe – wie Forge, zum Reproduzieren.\n\
+Dynamisch: wie Black Forest Labs/diffusers – μ wächst mit der Pixelzahl.\n\
+Manuell: eigener Shift (1 = aus, 3,16 = Forge).";
+
+pub const ETA: &str =
+    "Nur Euler a: Anteil des neuen Rauschens pro Schritt (0 = wie Euler, 1 = voll).";
+pub const T5_TOKENS: &str =
+    "Maximale T5-Länge. 256 = Forge-Standard, 512 = offizielle Länge (lange Prompts).";
+
+pub const LORA: &str = "Klick = LoRA mit Standardgewicht in den Prompt einfügen.\n\
+Gewicht 0,6–1,2 üblich; negativ kehrt den Effekt um.\n\
+LoRAs werden beim Laden eingerechnet → kein Tempoverlust beim Sampling.";

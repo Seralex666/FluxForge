@@ -42,7 +42,10 @@ pub fn parse(prompt: &str) -> ParsedPrompt {
         rest = &after[end + 1..];
     }
     text.push_str(rest);
-    ParsedPrompt { text: tidy(&text), loras }
+    ParsedPrompt {
+        text: tidy(&text),
+        loras,
+    }
 }
 
 fn parse_tag(inner: &str) -> Option<LoraRef> {
@@ -68,7 +71,11 @@ fn parse_tag(inner: &str) -> Option<LoraRef> {
     }
     let te_w = te.or(positional.first().copied()).unwrap_or(1.0);
     let unet_w = unet.or(positional.get(1).copied()).unwrap_or(te_w);
-    Some(LoraRef { name, unet_weight: unet_w, te_weight: te_w })
+    Some(LoraRef {
+        name,
+        unet_weight: unet_w,
+        te_weight: te_w,
+    })
 }
 
 fn tidy(s: &str) -> String {
@@ -79,7 +86,8 @@ fn tidy(s: &str) -> String {
     while out.contains(",,") {
         out = out.replace(",,", ",");
     }
-    out.trim_matches(|c: char| c == ',' || c.is_whitespace()).to_string()
+    out.trim_matches(|c: char| c == ',' || c.is_whitespace())
+        .to_string()
 }
 
 /// Tag für eine LoRA erzeugen (z. B. beim Klick in der LoRA-Liste).
@@ -90,7 +98,11 @@ pub fn lora_tag(name: &str, weight: f32) -> String {
 pub fn trim_float(v: f32) -> String {
     let s = format!("{v:.2}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s.is_empty() || s == "-" { "0".into() } else { s.to_string() }
+    if s.is_empty() || s == "-" {
+        "0".into()
+    } else {
+        s.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -99,11 +111,27 @@ mod tests {
 
     #[test]
     fn parses_forge_variants() {
-        let p = parse("a cat, <lora:fluffy:0.8>, sitting <lora:style:0.5:1.2> <lora:x:unet=0.3> <lora:plain>");
+        let p = parse(
+            "a cat, <lora:fluffy:0.8>, sitting <lora:style:0.5:1.2> <lora:x:unet=0.3> <lora:plain>",
+        );
         assert_eq!(p.text, "a cat, sitting");
         assert_eq!(p.loras.len(), 4);
-        assert_eq!(p.loras[0], LoraRef { name: "fluffy".into(), unet_weight: 0.8, te_weight: 0.8 });
-        assert_eq!(p.loras[1], LoraRef { name: "style".into(), unet_weight: 1.2, te_weight: 0.5 });
+        assert_eq!(
+            p.loras[0],
+            LoraRef {
+                name: "fluffy".into(),
+                unet_weight: 0.8,
+                te_weight: 0.8
+            }
+        );
+        assert_eq!(
+            p.loras[1],
+            LoraRef {
+                name: "style".into(),
+                unet_weight: 1.2,
+                te_weight: 0.5
+            }
+        );
         assert_eq!(p.loras[2].unet_weight, 0.3);
         assert_eq!(p.loras[2].te_weight, 1.0);
         assert_eq!(p.loras[3].unet_weight, 1.0);

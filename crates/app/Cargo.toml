@@ -1,6 +1,27 @@
 [package]
 name = "fluxforge"
+description = "FluxForge – schlanke FLUX.1-dev Oberfläche in Rust"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[[bin]]
+name = "fluxforge"
+path = "src/main.rs"
+
 [dependencies]
+fluxforge-core.workspace = true
+fluxforge-engine.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+image.workspace = true
+chrono.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+serde_json.workspace = true
+
+[features]
+default = []
+cuda = ["fluxforge-engine/cuda"]
+cudnn = ["fluxforge-engine/cudnn"]

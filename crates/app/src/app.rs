@@ -1,0 +1,1405 @@
+//! Hauptfenster: Regler links, Bild + Galerie in der Mitte, LoRAs rechts.
+
+use crate::help;
+use crate::worker::{Command, Message, Worker};
+use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
+use fluxforge_core::config::{AppConfig, ImageFormat, LoraPreviewMode, PreviewMethod, WeightDtype};
+use fluxforge_core::lora_lib::{self, LoraEntry};
+use fluxforge_core::params::{limits, GenerationParams, SamplerKind, SchedulerKind, ShiftMode};
+use fluxforge_core::{aspect, filename, imageio, infotext, prompt, schedule};
+use fluxforge_engine::{text::TextEncoders, Event, Job, LoraSpec};
+use image::RgbImage;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+struct GalleryItem {
+    tex: TextureHandle,
+    image: RgbImage,
+    seed: u64,
+    infotext: String,
+    params: GenerationParams,
+    path: Option<PathBuf>,
+}
+
+/// Daten des laufenden Auftrags (für Infotext und Dateinamen).
+struct RunningJob {
+    params: GenerationParams,
+    clean_prompt: String,
+    lora_names: Vec<String>,
+    extra: infotext::ExtraInfo,
+    model_name: String,
+    total: u32,
+    started: Instant,
+}
+
+#[derive(Default)]
+struct Progress {
+    image: usize,
+    step: usize,
+    total: usize,
+}
+
+pub struct App {
+    cfg: AppConfig,
+    cfg_path: PathBuf,
+    worker: Worker,
+    device: String,
+    loras: Vec<LoraEntry>,
+    lora_filter: String,
+    lora_thumbs: HashMap<PathBuf, Option<TextureHandle>>,
+    selected_lora: Option<usize>,
+    lora_hashes: HashMap<PathBuf, String>,
+    gallery: Vec<GalleryItem>,
+    selected: Option<usize>,
+    live: Option<TextureHandle>,
+    progress: Progress,
+    job: Option<RunningJob>,
+    log: Vec<String>,
+    error: Option<String>,
+    show_settings: bool,
+    megapixels: f32,
+    forge_root: String,
+    token_cache: (String, Option<(usize, usize)>),
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let cfg_path = AppConfig::default_path();
+        let mut cfg = AppConfig::load(&cfg_path).unwrap_or_else(|e| {
+            log::warn!(
+                "Konfiguration {} unlesbar ({e}), nutze Standard",
+                cfg_path.display()
+            );
+            AppConfig::default()
+        });
+        cfg.last_params = cfg.last_params.sanitized();
+        let worker = Worker::spawn(
+            cfg.models.clone(),
+            cfg.performance.clone(),
+            cc.egui_ctx.clone(),
+        );
+        let loras = lora_lib::scan(&cfg.models.lora_dirs);
+        let first_start = cfg.models.flux.is_none();
+        Self {
+            worker,
+            device: "startet…".into(),
+            loras,
+            lora_filter: String::new(),
+            lora_thumbs: HashMap::new(),
+            selected_lora: None,
+            lora_hashes: HashMap::new(),
+            gallery: Vec::new(),
+            selected: None,
+            live: None,
+            progress: Progress::default(),
+            job: None,
+            log: vec![format!("Konfiguration: {}", cfg_path.display())],
+            error: None,
+            show_settings: first_start,
+            megapixels: 1.0,
+            forge_root: r"D:\_AI\Forge WebUI".into(),
+            token_cache: (String::new(), None),
+            cfg,
+            cfg_path,
+        }
+    }
+
+    fn params(&mut self) -> &mut GenerationParams {
+        &mut self.cfg.last_params
+    }
+
+    fn save_config(&mut self) {
+        if let Err(e) = self.cfg.save(&self.cfg_path) {
+            self.log
+                .push(format!("Konfiguration nicht gespeichert: {e}"));
+        }
+    }
+
+    // ------------------------------------------------------------------ Ablauf
+
+    fn start(&mut self) {
+        self.error = None;
+        let p = self.cfg.last_params.sanitized();
+        self.cfg.last_params = p.clone();
+        let parsed = prompt::parse(&p.prompt);
+        let mut specs = Vec::new();
+        let mut extra = infotext::ExtraInfo::default();
+        for r in &parsed.loras {
+            let Some(entry) = self
+                .loras
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(&r.name))
+            else {
+                self.error = Some(format!(
+                    "LoRA „{}“ nicht gefunden. LoRA-Ordner in den Einstellungen prüfen.",
+                    r.name
+                ));
+                return;
+            };
+            let hash = self
+                .lora_hashes
+                .entry(entry.path.clone())
+                .or_insert_with(|| {
+                    lora_lib::addnet_hash(&entry.path)
+                        .map(|h| lora_lib::short_hash(&h))
+                        .unwrap_or_default()
+                })
+                .clone();
+            extra.lora_hashes.push((entry.name.clone(), hash));
+            specs.push(LoraSpec {
+                name: entry.name.clone(),
+                path: entry.path.clone(),
+                unet_weight: r.unet_weight,
+                te_weight: r.te_weight,
+            });
+        }
+        let model_name = self
+            .cfg
+            .models
+            .flux
+            .as_ref()
+            .and_then(|f| f.file_stem())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        extra.model_name = Some(model_name.clone());
+        self.job = Some(RunningJob {
+            params: p.clone(),
+            clean_prompt: parsed.text.clone(),
+            lora_names: specs.iter().map(|s| s.name.clone()).collect(),
+            extra,
+            model_name,
+            total: p.total_images(),
+            started: Instant::now(),
+        });
+        self.progress = Progress::default();
+        self.save_config();
+        self.worker.send(Command::Run(Job {
+            prompt: parsed.text,
+            params: p,
+            loras: specs,
+        }));
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok(m) = self.worker.rx.try_recv() {
+            match m {
+                Message::Device(d) => self.device = d,
+                Message::Error(e) => {
+                    self.log.push(format!("Fehler: {e}"));
+                    self.error = Some(e);
+                }
+                Message::Idle => {
+                    self.job = None;
+                    self.live = None;
+                }
+                Message::Engine(ev) => self.on_event(ctx, ev),
+            }
+        }
+        if self.job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    fn on_event(&mut self, ctx: &egui::Context, ev: Event) {
+        match ev {
+            Event::Status(s) => self.log.push(s),
+            Event::Step {
+                first_image,
+                step,
+                total,
+                preview,
+            } => {
+                self.progress = Progress {
+                    image: first_image,
+                    step,
+                    total,
+                };
+                if let Some(img) = preview {
+                    let ci = ColorImage::from_rgb(
+                        [img.width() as usize, img.height() as usize],
+                        img.as_raw(),
+                    );
+                    self.live = Some(ctx.load_texture("live", ci, TextureOptions::LINEAR));
+                }
+            }
+            Event::Image {
+                index,
+                seed,
+                image,
+                partial,
+            } => {
+                let Some(job) = &self.job else { return };
+                let mut params = job.params.clone();
+                params.seed = seed as i64;
+                let text = infotext::create(&job.params, seed, &job.extra);
+                let mut path = None;
+                if self.cfg.output.auto_save {
+                    let nctx = filename::NameContext {
+                        params: &job.params,
+                        clean_prompt: &job.clean_prompt,
+                        seed,
+                        model_name: &job.model_name,
+                        lora_names: &job.lora_names,
+                        batch_index: index as u32 % job.params.batch_size,
+                        generation_index: index as u32,
+                        time: chrono::Local::now(),
+                    };
+                    let target = filename::target_path(
+                        &self.cfg.output.out_dir,
+                        &self.cfg.output.dir_pattern,
+                        &self.cfg.output.file_pattern,
+                        self.cfg.output.format.ext(),
+                        &nctx,
+                    );
+                    match imageio::save_image(&image, &target, &text, &self.cfg.output) {
+                        Ok(()) => path = Some(target),
+                        Err(e) => self.log.push(format!("Speichern fehlgeschlagen: {e}")),
+                    }
+                    if self.cfg.output.save_json {
+                        if let Some(p) = &path {
+                            let _ = std::fs::write(
+                                p.with_extension("json"),
+                                serde_json_params(&params),
+                            );
+                        }
+                    }
+                }
+                let ci = ColorImage::from_rgb(
+                    [image.width() as usize, image.height() as usize],
+                    image.as_raw(),
+                );
+                let tex = ctx.load_texture(
+                    format!("img{}", self.gallery.len()),
+                    ci,
+                    TextureOptions::LINEAR,
+                );
+                self.log.push(format!(
+                    "Bild {}/{} fertig (Seed {seed}){}",
+                    index + 1,
+                    job.total,
+                    if partial {
+                        " – vorzeitig beendet"
+                    } else {
+                        ""
+                    }
+                ));
+                self.gallery.push(GalleryItem {
+                    tex,
+                    image,
+                    seed,
+                    infotext: text,
+                    params,
+                    path,
+                });
+                self.selected = Some(self.gallery.len() - 1);
+                self.live = None;
+            }
+            Event::Done {
+                images,
+                seconds,
+                interrupted,
+            } => {
+                let per = if images > 0 {
+                    seconds / images as f64
+                } else {
+                    0.0
+                };
+                self.log.push(format!(
+                    "{} {images} Bild(er) in {seconds:.1} s ({per:.1} s/Bild)",
+                    if interrupted {
+                        "Abgebrochen nach"
+                    } else {
+                        "Fertig:"
+                    }
+                ));
+            }
+        }
+    }
+
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        for p in dropped {
+            match imageio::read_png_infotext(&p) {
+                Ok(Some(t)) => {
+                    let parsed = infotext::parse(&t, &self.cfg.last_params);
+                    self.cfg.last_params = parsed.sanitized();
+                    self.log
+                        .push(format!("Parameter aus {} übernommen", p.display()));
+                }
+                Ok(None) => {
+                    self.error = Some(format!("{} enthält keine Generierungsinfos", p.display()))
+                }
+                Err(e) => self.error = Some(format!("{}: {e}", p.display())),
+            }
+        }
+    }
+
+    fn save_as_lora_preview(&mut self) {
+        let (Some(gi), Some(li)) = (self.selected, self.selected_lora) else {
+            return;
+        };
+        let (Some(item), Some(entry)) = (self.gallery.get(gi), self.loras.get(li)) else {
+            return;
+        };
+        let target = entry.preview_target();
+        if self.cfg.output.lora_preview_mode == LoraPreviewMode::KeepExisting
+            && entry.preview.is_some()
+        {
+            self.error = Some(format!(
+                "{} hat schon eine Vorschau (Einstellung: vorhandene behalten)",
+                entry.name
+            ));
+            return;
+        }
+        match imageio::save_png(&item.image, &target, &item.infotext) {
+            Ok(()) => {
+                self.log
+                    .push(format!("LoRA-Vorschau gespeichert: {}", target.display()));
+                self.lora_thumbs.remove(&entry.path);
+                let path = entry.path.clone();
+                if let Some(e) = self.loras.iter_mut().find(|e| e.path == path) {
+                    e.preview = Some(target);
+                }
+            }
+            Err(e) => self.error = Some(format!("Vorschau speichern: {e}")),
+        }
+    }
+
+    fn rescan_loras(&mut self) {
+        self.loras = lora_lib::scan(&self.cfg.models.lora_dirs);
+        self.lora_thumbs.clear();
+        self.selected_lora = None;
+        self.log
+            .push(format!("{} LoRA(s) gefunden", self.loras.len()));
+    }
+
+    // ------------------------------------------------------------------ UI-Teile
+
+    fn ui_top(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("FluxForge").size(17.0).strong());
+            ui.label(RichText::new("FLUX.1-dev").weak());
+            ui.separator();
+            ui.label(format!("Gerät: {}", self.device));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("⚙ Einstellungen").clicked() {
+                    self.show_settings = !self.show_settings;
+                }
+                if ui
+                    .button("Modelle entladen")
+                    .on_hover_text("Gibt VRAM/RAM frei")
+                    .clicked()
+                {
+                    self.worker.send(Command::Unload);
+                }
+                if ui.button("📂 Ausgabe").clicked() {
+                    open_path(&self.cfg.output.out_dir);
+                }
+            });
+        });
+    }
+
+    fn ui_params(&mut self, ui: &mut egui::Ui) {
+        let running = self.job.is_some();
+        ui.spacing_mut().slider_width = (ui.available_width() - 150.0).clamp(140.0, 320.0);
+        egui::ScrollArea::vertical()
+            .id_salt("params")
+            .show(ui, |ui| {
+                // Prompt
+                ui.label(RichText::new("Prompt").strong())
+                    .on_hover_text(help::PROMPT);
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.cfg.last_params.prompt)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY),
+                );
+                if self.token_cache.0 != self.cfg.last_params.prompt {
+                    let clean = prompt::parse(&self.cfg.last_params.prompt).text;
+                    self.token_cache = (
+                        self.cfg.last_params.prompt.clone(),
+                        TextEncoders::count_tokens(&clean),
+                    );
+                }
+                if let Some((t5, clip)) = self.token_cache.1 {
+                    let max = self.cfg.last_params.t5_max_tokens;
+                    let col = if t5 > max {
+                        Color32::from_rgb(220, 90, 60)
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.label(
+                        RichText::new(format!("T5 {t5}/{max} · CLIP {clip}/77"))
+                            .small()
+                            .color(col),
+                    );
+                }
+
+                let cfg_on = self.cfg.last_params.uses_true_cfg();
+                ui.label(RichText::new("Negativer Prompt").strong())
+                    .on_hover_text(help::NEGATIVE);
+                ui.add_enabled(
+                    cfg_on,
+                    egui::TextEdit::multiline(&mut self.cfg.last_params.negative_prompt)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(if cfg_on {
+                            ""
+                        } else {
+                            "nur aktiv bei CFG Scale > 1"
+                        }),
+                );
+                ui.separator();
+
+                self.ui_size(ui);
+                ui.separator();
+
+                let p = &mut self.cfg.last_params;
+                egui::Grid::new("sampling")
+                    .num_columns(2)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Schritte").on_hover_text(help::STEPS);
+                        ui.add(egui::Slider::new(
+                            &mut p.steps,
+                            limits::STEPS_MIN..=limits::STEPS_MAX,
+                        ));
+                        ui.end_row();
+
+                        ui.label("Sampler").on_hover_text(help::SAMPLER);
+                        egui::ComboBox::from_id_salt("sampler")
+                            .selected_text(p.sampler.label())
+                            .show_ui(ui, |ui| {
+                                for s in SamplerKind::ALL {
+                                    ui.selectable_value(&mut p.sampler, s, s.label());
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Scheduler").on_hover_text(help::SCHEDULER);
+                        egui::ComboBox::from_id_salt("scheduler")
+                            .selected_text(p.scheduler.label())
+                            .show_ui(ui, |ui| {
+                                for s in SchedulerKind::ALL {
+                                    ui.selectable_value(&mut p.scheduler, s, s.label());
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Distilled CFG").on_hover_text(help::DCFG);
+                        ui.add(
+                            egui::Slider::new(
+                                &mut p.distilled_cfg_scale,
+                                limits::DCFG_MIN..=limits::DCFG_MAX,
+                            )
+                            .step_by(0.1)
+                            .fixed_decimals(1),
+                        );
+                        ui.end_row();
+
+                        ui.label("CFG Scale").on_hover_text(help::CFG);
+                        ui.add(
+                            egui::Slider::new(&mut p.cfg_scale, limits::CFG_MIN..=limits::CFG_MAX)
+                                .step_by(0.1)
+                                .fixed_decimals(1),
+                        );
+                        ui.end_row();
+
+                        ui.label("Seed").on_hover_text(help::SEED);
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut p.seed).range(-1..=4_294_967_293i64));
+                            if ui.button("🎲").on_hover_text("Zufällig (-1)").clicked() {
+                                p.seed = -1;
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Batch count").on_hover_text(help::BATCH_COUNT);
+                        ui.add(
+                            egui::Slider::new(&mut p.batch_count, 1..=limits::BATCH_COUNT_MAX)
+                                .logarithmic(true),
+                        );
+                        ui.end_row();
+
+                        ui.label("Batch size").on_hover_text(help::BATCH_SIZE);
+                        ui.add(egui::Slider::new(
+                            &mut p.batch_size,
+                            1..=limits::BATCH_SIZE_MAX,
+                        ));
+                        ui.end_row();
+                    });
+
+                // σ-Kurve
+                let mu = schedule::mu_for(p.shift, p.image_seq_len());
+                let sig = schedule::sigmas(p.scheduler, p.steps as usize, mu);
+                sigma_plot(ui, &sig);
+
+                egui::CollapsingHeader::new("Erweitert")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Shift").on_hover_text(help::SHIFT);
+                            let mut mode = match p.shift {
+                                ShiftMode::ForgeFixed => 0,
+                                ShiftMode::Dynamic => 1,
+                                ShiftMode::Manual(_) => 2,
+                            };
+                            ui.selectable_value(&mut mode, 0, "Forge (fest)");
+                            ui.selectable_value(&mut mode, 1, "Dynamisch");
+                            ui.selectable_value(&mut mode, 2, "Manuell");
+                            p.shift = match (mode, p.shift) {
+                                (0, _) => ShiftMode::ForgeFixed,
+                                (1, _) => ShiftMode::Dynamic,
+                                (_, ShiftMode::Manual(v)) => ShiftMode::Manual(v),
+                                _ => ShiftMode::Manual(1.15f64.exp()),
+                            };
+                        });
+                        if let ShiftMode::Manual(v) = &mut p.shift {
+                            ui.add(
+                                egui::Slider::new(v, 1.0..=8.0)
+                                    .text("Shift")
+                                    .fixed_decimals(2),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!("μ = {mu:.3} · Shift = {:.2}", mu.exp()))
+                                .small()
+                                .weak(),
+                        );
+                        ui.add_enabled(
+                            p.sampler.is_stochastic(),
+                            egui::Slider::new(&mut p.eta, 0.0..=1.0).text("Eta"),
+                        )
+                        .on_hover_text(help::ETA);
+                        ui.horizontal(|ui| {
+                            ui.label("T5-Tokens").on_hover_text(help::T5_TOKENS);
+                            ui.selectable_value(&mut p.t5_max_tokens, 256, "256");
+                            ui.selectable_value(&mut p.t5_max_tokens, 512, "512");
+                        });
+                    });
+
+                let evals = p.total_model_evals();
+                ui.label(
+                    RichText::new(format!(
+                        "{} Bild(er) · {evals} Modellaufrufe",
+                        p.total_images()
+                    ))
+                    .small()
+                    .weak(),
+                );
+            });
+
+        ui.add_space(6.0);
+        ui.separator();
+        if running {
+            let ctl = self.worker.control.clone();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_sized([150.0, 36.0], egui::Button::new("⏹ Abbrechen"))
+                    .clicked()
+                {
+                    ctl.interrupt.store(true, Ordering::Relaxed);
+                }
+                if ui
+                    .add_sized([150.0, 36.0], egui::Button::new("⏭ Überspringen"))
+                    .on_hover_text("Aktuellen Durchlauf beenden, nächsten starten")
+                    .clicked()
+                {
+                    ctl.skip.store(true, Ordering::Relaxed);
+                }
+            });
+        } else {
+            let btn = egui::Button::new(RichText::new("Generieren").size(18.0).strong())
+                .fill(Color32::from_rgb(196, 98, 32));
+            if ui.add_sized([ui.available_width(), 42.0], btn).clicked()
+                || ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl)
+            {
+                self.start();
+            }
+            ui.label(RichText::new("Strg+Enter").small().weak());
+        }
+    }
+
+    fn ui_size(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Größe").strong())
+            .on_hover_text(help::SIZE);
+        let portrait = self.cfg.last_params.height > self.cfg.last_params.width;
+        ui.horizontal_wrapped(|ui| {
+            for r in aspect::PRESETS {
+                let (w, h) = aspect::size_for(r.w, r.h, self.megapixels, portrait && r.w != r.h);
+                let label = if portrait && r.w != r.h {
+                    format!("{}:{}", r.h, r.w)
+                } else {
+                    format!("{}:{}", r.w, r.h)
+                };
+                let active = self.cfg.last_params.width == w && self.cfg.last_params.height == h;
+                if ui
+                    .selectable_label(active, label)
+                    .on_hover_text(format!("{} – {w}×{h}", r.name))
+                    .clicked()
+                {
+                    self.cfg.last_params.width = w;
+                    self.cfg.last_params.height = h;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("mp")
+                .selected_text(format!("{} MP", self.megapixels))
+                .show_ui(ui, |ui| {
+                    for (mp, label) in aspect::MEGAPIXEL_PRESETS {
+                        ui.selectable_value(&mut self.megapixels, *mp, *label);
+                    }
+                });
+            if ui
+                .button("⇄")
+                .on_hover_text("Hoch-/Querformat tauschen")
+                .clicked()
+            {
+                let p = self.params();
+                std::mem::swap(&mut p.width, &mut p.height);
+            }
+            let p = &self.cfg.last_params;
+            ui.label(
+                RichText::new(aspect::describe(p.width, p.height))
+                    .small()
+                    .weak(),
+            );
+        });
+        let p = &mut self.cfg.last_params;
+        ui.add(
+            egui::Slider::new(&mut p.width, limits::SIZE_MIN..=limits::SIZE_MAX)
+                .step_by(16.0)
+                .text("Breite"),
+        );
+        ui.add(
+            egui::Slider::new(&mut p.height, limits::SIZE_MIN..=limits::SIZE_MAX)
+                .step_by(16.0)
+                .text("Höhe"),
+        );
+    }
+
+    fn ui_center(&mut self, ui: &mut egui::Ui) {
+        if let Some(e) = self.error.clone() {
+            ui.horizontal(|ui| {
+                ui.colored_label(Color32::from_rgb(230, 90, 70), format!("⚠ {e}"));
+                if ui.small_button("✕").clicked() {
+                    self.error = None;
+                }
+            });
+        }
+        if let Some(job) = &self.job {
+            let total_steps = (job.params.steps as usize).max(1);
+            let runs = job.params.batch_count as usize;
+            let run = self.progress.image / job.params.batch_size.max(1) as usize;
+            let frac = (run as f32 + self.progress.step as f32 / total_steps as f32) / runs as f32;
+            let elapsed = job.started.elapsed().as_secs_f32();
+            let eta = if frac > 0.01 {
+                elapsed / frac - elapsed
+            } else {
+                0.0
+            };
+            ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).text(format!(
+                "Durchlauf {}/{} · Schritt {}/{} · {elapsed:.0} s · noch ~{eta:.0} s",
+                run + 1,
+                runs,
+                self.progress.step,
+                self.progress.total
+            )));
+        }
+
+        let gallery_h = if self.gallery.is_empty() { 0.0 } else { 110.0 };
+        let info_h = if self.selected.is_some() { 120.0 } else { 0.0 };
+        let avail = ui.available_size() - Vec2::new(0.0, gallery_h + info_h + 10.0);
+
+        // Großes Bild: Live-Vorschau während des Laufs, sonst Auswahl.
+        let tex = self.live.clone().or_else(|| {
+            self.selected
+                .and_then(|i| self.gallery.get(i))
+                .map(|g| g.tex.clone())
+        });
+        ui.allocate_ui(avail.max(Vec2::splat(64.0)), |ui| {
+            ui.centered_and_justified(|ui| match &tex {
+                Some(t) => {
+                    let (w, h) = (self.cfg.last_params.width as f32, self.cfg.last_params.height as f32);
+                    let s = t.size_vec2();
+                    // Vorschau hat 1/8-Auflösung → auf Endgröße-Verhältnis skalieren.
+                    let target = if self.live.is_some() { Vec2::new(w, h) } else { s };
+                    let scale = (avail.x / target.x).min(avail.y / target.y).min(if self.live.is_some() { 8.0 } else { 1.0 });
+                    ui.add(egui::Image::new(t).fit_to_exact_size(target * scale));
+                }
+                None => {
+                    ui.label(RichText::new("Noch kein Bild.\nPrompt eingeben und „Generieren“ drücken.\nPNG hierher ziehen übernimmt dessen Parameter.").weak());
+                }
+            });
+        });
+
+        if let Some(i) = self.selected {
+            if let Some((item_params, item_seed, item_path)) = self
+                .gallery
+                .get(i)
+                .map(|g| (g.params.clone(), g.seed, g.path.clone()))
+            {
+                let mut apply = None;
+                let mut save = false;
+                ui.horizontal(|ui| {
+                    if ui.button("Parameter übernehmen").clicked() {
+                        apply = Some(item_params.clone());
+                    }
+                    if ui.button("♻ Seed übernehmen").clicked() {
+                        let mut p = self.cfg.last_params.clone();
+                        p.seed = item_seed as i64;
+                        apply = Some(p);
+                    }
+                    match &item_path {
+                        Some(path) => {
+                            if ui.button("📂 Im Ordner zeigen").clicked() {
+                                open_path(path.parent().unwrap_or(Path::new(".")));
+                            }
+                            ui.label(RichText::new(path.display().to_string()).small().weak());
+                        }
+                        None => {
+                            if ui.button("💾 Speichern").clicked() {
+                                save = true;
+                            }
+                        }
+                    }
+                });
+                if let Some(p) = apply {
+                    self.cfg.last_params = p;
+                }
+                if save {
+                    self.save_selected();
+                }
+                if let Some(item) = self.selected.and_then(|i| self.gallery.get(i)) {
+                    egui::ScrollArea::vertical()
+                        .id_salt("info")
+                        .max_height(70.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&item.infotext).small().monospace());
+                        });
+                }
+            }
+        }
+
+        if !self.gallery.is_empty() {
+            egui::ScrollArea::horizontal()
+                .id_salt("gallery")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (i, g) in self.gallery.iter().enumerate().rev() {
+                            let s = g.tex.size_vec2();
+                            let size = s * (96.0 / s.y);
+                            let r = ui.add(
+                                egui::Image::new(&g.tex)
+                                    .fit_to_exact_size(size)
+                                    .sense(egui::Sense::click()),
+                            );
+                            if Some(i) == self.selected {
+                                ui.painter().rect_stroke(
+                                    r.rect,
+                                    2.0,
+                                    egui::Stroke::new(2.0, Color32::from_rgb(230, 140, 50)),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
+                            if r.on_hover_text(format!("Seed {}", g.seed)).clicked() {
+                                self.selected = Some(i);
+                            }
+                        }
+                    });
+                });
+        }
+    }
+
+    fn save_selected(&mut self) {
+        let Some(i) = self.selected else { return };
+        let Some(item) = self.gallery.get(i) else {
+            return;
+        };
+        let clean = prompt::parse(&item.params.prompt).text;
+        let nctx = filename::NameContext {
+            params: &item.params,
+            clean_prompt: &clean,
+            seed: item.seed,
+            model_name: "flux",
+            lora_names: &[],
+            batch_index: 0,
+            generation_index: 0,
+            time: chrono::Local::now(),
+        };
+        let target = filename::target_path(
+            &self.cfg.output.out_dir,
+            &self.cfg.output.dir_pattern,
+            &self.cfg.output.file_pattern,
+            self.cfg.output.format.ext(),
+            &nctx,
+        );
+        match imageio::save_image(&item.image, &target, &item.infotext, &self.cfg.output) {
+            Ok(()) => {
+                self.log.push(format!("Gespeichert: {}", target.display()));
+                if let Some(it) = self.gallery.get_mut(i) {
+                    it.path = Some(target);
+                }
+            }
+            Err(e) => self.error = Some(format!("Speichern: {e}")),
+        }
+    }
+
+    fn ui_loras(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("LoRAs").strong())
+                .on_hover_text(help::LORA);
+            if ui
+                .small_button("⟳")
+                .on_hover_text("Ordner neu einlesen")
+                .clicked()
+            {
+                self.rescan_loras();
+            }
+        });
+        ui.add(egui::TextEdit::singleline(&mut self.lora_filter).hint_text("Suchen…"));
+
+        // Aktive LoRAs im Prompt mit Gewichtsreglern
+        let parsed = prompt::parse(&self.cfg.last_params.prompt);
+        if !parsed.loras.is_empty() {
+            ui.label(RichText::new("Aktiv").small().weak());
+            for l in &parsed.loras {
+                ui.horizontal(|ui| {
+                    let mut w = l.unet_weight;
+                    let found = self
+                        .loras
+                        .iter()
+                        .any(|e| e.name.eq_ignore_ascii_case(&l.name));
+                    let name = if found {
+                        RichText::new(&l.name)
+                    } else {
+                        RichText::new(format!("{} (fehlt)", l.name))
+                            .color(Color32::from_rgb(220, 90, 60))
+                    };
+                    ui.label(name);
+                    if ui
+                        .add(egui::DragValue::new(&mut w).speed(0.01).range(-3.0..=3.0))
+                        .changed()
+                    {
+                        self.cfg.last_params.prompt =
+                            replace_lora_weight(&self.cfg.last_params.prompt, &l.name, w);
+                    }
+                    if ui.small_button("✕").clicked() {
+                        self.cfg.last_params.prompt =
+                            remove_lora(&self.cfg.last_params.prompt, &l.name);
+                    }
+                });
+            }
+            ui.separator();
+        }
+
+        let filter = self.lora_filter.to_lowercase();
+        let height = ui.available_height()
+            - if self.selected_lora.is_some() {
+                260.0
+            } else {
+                0.0
+            };
+        egui::ScrollArea::vertical()
+            .id_salt("lora_list")
+            .max_height(height.max(120.0))
+            .show(ui, |ui| {
+                let mut last_folder = None::<String>;
+                for i in 0..self.loras.len() {
+                    let e = &self.loras[i];
+                    if !filter.is_empty()
+                        && !e.name.to_lowercase().contains(&filter)
+                        && !e.folder.to_lowercase().contains(&filter)
+                    {
+                        continue;
+                    }
+                    if last_folder.as_deref() != Some(e.folder.as_str()) {
+                        last_folder = Some(e.folder.clone());
+                        if !e.folder.is_empty() {
+                            ui.label(RichText::new(format!("📁 {}", e.folder)).small().weak());
+                        }
+                    }
+                    let thumb = self.thumb(ui.ctx(), i);
+                    let e = self.loras[i].clone();
+                    let is_flux = e.train.detected != lora_lib::LoraFamily::Other;
+                    ui.horizontal(|ui| {
+                        match &thumb {
+                            Some(t) => {
+                                ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(40.0)));
+                            }
+                            None => {
+                                ui.add_sized(
+                                    [40.0, 40.0],
+                                    egui::Label::new(RichText::new("—").weak()),
+                                );
+                            }
+                        }
+                        let mut text = RichText::new(&e.name);
+                        if !is_flux {
+                            text = text.weak().italics();
+                        }
+                        let resp = ui.selectable_label(self.selected_lora == Some(i), text);
+                        let resp = if is_flux {
+                            resp
+                        } else {
+                            resp.on_hover_text("Keine FLUX-LoRA erkannt")
+                        };
+                        if resp.clicked() {
+                            self.selected_lora = Some(i);
+                        }
+                        if resp.double_clicked()
+                            || ui
+                                .small_button("+")
+                                .on_hover_text("In Prompt einfügen")
+                                .clicked()
+                        {
+                            self.insert_lora(i);
+                        }
+                    });
+                }
+                if self.loras.is_empty() {
+                    ui.label(
+                        RichText::new("Keine LoRAs. Ordner in den Einstellungen hinzufügen.")
+                            .weak(),
+                    );
+                }
+            });
+
+        if let Some(i) = self.selected_lora {
+            ui.separator();
+            self.ui_lora_details(ui, i);
+        }
+    }
+
+    fn ui_lora_details(&mut self, ui: &mut egui::Ui, i: usize) {
+        let Some(e) = self.loras.get(i).cloned() else {
+            return;
+        };
+        ui.label(RichText::new(&e.name).strong());
+        ui.label(
+            RichText::new(format!(
+                "{:.0} MB · Rang {} · Alpha {} · {} Tensoren",
+                e.size_bytes as f64 / 1_048_576.0,
+                e.train.rank.as_deref().unwrap_or("?"),
+                e.train.alpha.as_deref().unwrap_or("?"),
+                e.train.tensor_count
+            ))
+            .small()
+            .weak(),
+        );
+        if let Some(b) = &e.train.base_model {
+            ui.label(RichText::new(format!("Basis: {b}")).small().weak());
+        }
+        let mut changed = false;
+        let mut user = e.user.clone();
+        ui.horizontal(|ui| {
+            ui.label("Trigger:");
+            changed |= ui.text_edit_singleline(&mut user.activation_text).changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Standardgewicht:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut user.preferred_weight)
+                        .speed(0.01)
+                        .range(0.0..=2.0),
+                )
+                .changed();
+        });
+        if !e.train.top_tags.is_empty() {
+            ui.label(
+                RichText::new("Häufigste Trainings-Tags (Klick = in Prompt):")
+                    .small()
+                    .weak(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for (t, n) in e.train.top_tags.iter().take(10) {
+                    if ui.small_button(format!("{t} ({n})")).clicked() {
+                        let p = &mut self.cfg.last_params.prompt;
+                        if !p.is_empty() && !p.trim_end().ends_with(',') {
+                            p.push_str(", ");
+                        }
+                        p.push_str(t);
+                    }
+                }
+            });
+        }
+        if changed {
+            if let Some(entry) = self.loras.get_mut(i) {
+                entry.user = user;
+                if let Err(err) = entry.save_user_metadata() {
+                    self.error = Some(format!("Metadaten speichern: {err}"));
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.button("In Prompt").clicked() {
+                self.insert_lora(i);
+            }
+            let can = self.selected.is_some();
+            if ui
+                .add_enabled(can, egui::Button::new("🖼 Als Vorschau speichern"))
+                .on_hover_text("Ausgewähltes Bild als <lora>.png neben die LoRA speichern (inkl. Parameter, wie Forge)")
+                .clicked()
+            {
+                self.save_as_lora_preview();
+            }
+        });
+    }
+
+    fn insert_lora(&mut self, i: usize) {
+        let Some(e) = self.loras.get(i) else { return };
+        let p = &mut self.cfg.last_params.prompt;
+        if prompt::parse(p)
+            .loras
+            .iter()
+            .any(|l| l.name.eq_ignore_ascii_case(&e.name))
+        {
+            return;
+        }
+        if !p.is_empty() && !p.ends_with(' ') {
+            p.push(' ');
+        }
+        p.push_str(&prompt::lora_tag(&e.name, e.default_weight()));
+        if !e.user.activation_text.is_empty() && !p.contains(&e.user.activation_text) {
+            p.push_str(", ");
+            p.push_str(&e.user.activation_text);
+        }
+    }
+
+    fn thumb(&mut self, ctx: &egui::Context, i: usize) -> Option<TextureHandle> {
+        let e = &self.loras[i];
+        if let Some(t) = self.lora_thumbs.get(&e.path) {
+            return t.clone();
+        }
+        let tex = e
+            .preview
+            .as_ref()
+            .and_then(|p| image::open(p).ok())
+            .map(|img| {
+                let img = img.thumbnail(96, 96).to_rgb8();
+                let ci = ColorImage::from_rgb(
+                    [img.width() as usize, img.height() as usize],
+                    img.as_raw(),
+                );
+                ctx.load_texture(
+                    format!("thumb{}", e.path.display()),
+                    ci,
+                    TextureOptions::LINEAR,
+                )
+            });
+        self.lora_thumbs.insert(e.path.clone(), tex.clone());
+        tex
+    }
+
+    fn ui_settings(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_settings;
+        let mut apply_engine = false;
+        let mut rescan = false;
+        egui::Window::new("Einstellungen").open(&mut open).default_width(640.0).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("Modelle");
+                ui.horizontal(|ui| {
+                    ui.label("Forge-Ordner:");
+                    ui.text_edit_singleline(&mut self.forge_root);
+                    if ui.button("Pfade übernehmen").on_hover_text("Sucht FLUX, T5, CLIP-L, VAE und LoRA-Ordner in der Forge-Installation").clicked() {
+                        let report = self.cfg.import_forge(Path::new(&self.forge_root));
+                        self.log.extend(report);
+                        apply_engine = true;
+                        rescan = true;
+                    }
+                });
+                let m = &mut self.cfg.models;
+                apply_engine |= path_row(ui, "FLUX.1-dev", &mut m.flux, &["safetensors", "gguf", "sft"]);
+                apply_engine |= path_row(ui, "T5-XXL", &mut m.t5, &["safetensors"]);
+                apply_engine |= path_row(ui, "CLIP-L", &mut m.clip_l, &["safetensors"]);
+                apply_engine |= path_row(ui, "VAE (ae)", &mut m.vae, &["safetensors", "sft"]);
+
+                ui.label(RichText::new("LoRA-Ordner").strong());
+                let mut remove = None;
+                for (i, d) in m.lora_dirs.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(d.display().to_string());
+                        if ui.small_button("✕").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    m.lora_dirs.remove(i);
+                    rescan = true;
+                }
+                if ui.button("+ Ordner hinzufügen").clicked() {
+                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                        m.lora_dirs.push(d);
+                        rescan = true;
+                    }
+                }
+
+                ui.separator();
+                ui.heading("Speichern");
+                let o = &mut self.cfg.output;
+                ui.horizontal(|ui| {
+                    ui.label("Ausgabeordner:");
+                    let mut s = o.out_dir.display().to_string();
+                    if ui.text_edit_singleline(&mut s).changed() {
+                        o.out_dir = PathBuf::from(s);
+                    }
+                    if ui.button("…").clicked() {
+                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                            o.out_dir = d;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Ordner-Muster:");
+                    ui.text_edit_singleline(&mut o.dir_pattern);
+                    ui.label("Datei-Muster:");
+                    ui.text_edit_singleline(&mut o.file_pattern);
+                });
+                ui.collapsing("Platzhalter", |ui| {
+                    for (t, d) in filename::TOKENS {
+                        ui.label(format!("{t}  –  {d}"));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Format:");
+                    ui.selectable_value(&mut o.format, ImageFormat::Png, "PNG (mit Parametern)");
+                    ui.selectable_value(&mut o.format, ImageFormat::Jpeg, "JPEG");
+                    ui.selectable_value(&mut o.format, ImageFormat::Webp, "WebP (verlustfrei)");
+                });
+                if o.format == ImageFormat::Jpeg {
+                    ui.add(egui::Slider::new(&mut o.quality, 1..=100).text("JPEG-Qualität"));
+                }
+                ui.checkbox(&mut o.auto_save, "Jedes Bild automatisch speichern");
+                ui.checkbox(&mut o.save_txt, "Parameter zusätzlich als .txt speichern");
+                ui.checkbox(&mut o.save_json, "Parameter zusätzlich als .json speichern");
+                ui.horizontal(|ui| {
+                    ui.label("LoRA-Vorschau:");
+                    ui.selectable_value(&mut o.lora_preview_mode, LoraPreviewMode::Replace, "ersetzen");
+                    ui.selectable_value(&mut o.lora_preview_mode, LoraPreviewMode::KeepExisting, "vorhandene behalten");
+                });
+
+                ui.separator();
+                ui.heading("Leistung");
+                let pf = &mut self.cfg.performance;
+                ui.horizontal(|ui| {
+                    ui.label("Rechengenauigkeit:");
+                    apply_engine |= ui.selectable_value(&mut pf.dtype, WeightDtype::Bf16, "bf16 (empfohlen)").changed();
+                    apply_engine |= ui.selectable_value(&mut pf.dtype, WeightDtype::F16, "fp16").changed();
+                    apply_engine |= ui.selectable_value(&mut pf.dtype, WeightDtype::F32, "fp32").changed();
+                });
+                apply_engine |= ui.add(egui::DragValue::new(&mut pf.cuda_device).range(0..=7).prefix("CUDA-Gerät ")).changed();
+                apply_engine |= ui
+                    .checkbox(&mut pf.offload_text_encoders, "Text-Encoder nach dem Encodieren entladen (spart ~9 GB VRAM)")
+                    .changed();
+                apply_engine |= ui.checkbox(&mut pf.vae_on_cpu, "VAE auf der CPU (spart VRAM, langsamer)").changed();
+                ui.horizontal(|ui| {
+                    ui.label("Live-Vorschau:");
+                    apply_engine |= ui.selectable_value(&mut pf.preview, PreviewMethod::Approx, "Schnell (Approx)").changed();
+                    apply_engine |= ui.selectable_value(&mut pf.preview, PreviewMethod::FullVae, "Exakt (VAE)").changed();
+                    apply_engine |= ui.selectable_value(&mut pf.preview, PreviewMethod::Off, "Aus").changed();
+                });
+                apply_engine |= ui.add(egui::Slider::new(&mut pf.preview_every, 1..=10).text("Vorschau alle N Schritte")).changed();
+
+                ui.separator();
+                ui.collapsing("Protokoll", |ui| {
+                    egui::ScrollArea::vertical().max_height(200.0).stick_to_bottom(true).show(ui, |ui| {
+                        for l in &self.log {
+                            ui.label(RichText::new(l).small().monospace());
+                        }
+                    });
+                });
+            });
+        });
+        self.show_settings = open;
+        if apply_engine {
+            self.worker.send(Command::Reconfigure(
+                self.cfg.models.clone(),
+                self.cfg.performance.clone(),
+            ));
+        }
+        if rescan {
+            self.rescan_loras();
+        }
+        if apply_engine || rescan || !open {
+            self.save_config();
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx);
+        self.handle_drops(&ctx);
+
+        egui::Panel::top("top").show(ui, |ui| self.ui_top(ui));
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.label(
+                RichText::new(self.log.last().cloned().unwrap_or_default())
+                    .small()
+                    .weak(),
+            );
+        });
+        egui::Panel::left("params")
+            .resizable(true)
+            .default_size(400.0)
+            .min_size(320.0)
+            .show(ui, |ui| self.ui_params(ui));
+        egui::Panel::right("loras")
+            .resizable(true)
+            .default_size(300.0)
+            .min_size(220.0)
+            .show(ui, |ui| self.ui_loras(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.ui_center(ui));
+        if self.show_settings {
+            self.ui_settings(&ctx);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_config();
+    }
+}
+
+// ---------------------------------------------------------------------- Hilfen
+
+fn path_row(ui: &mut egui::Ui, label: &str, value: &mut Option<PathBuf>, exts: &[&str]) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.add_sized([90.0, 20.0], egui::Label::new(label));
+        let mut s = value
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let ok = value.as_ref().map(|p| p.is_file()).unwrap_or(false);
+        let color = if ok || s.is_empty() {
+            ui.visuals().text_color()
+        } else {
+            Color32::from_rgb(220, 90, 60)
+        };
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut s)
+                .desired_width(400.0)
+                .text_color(color),
+        );
+        if edit.lost_focus() {
+            *value = if s.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(s.trim()))
+            };
+            changed = true;
+        }
+        if ui.button("…").clicked() {
+            if let Some(p) = rfd::FileDialog::new().add_filter(label, exts).pick_file() {
+                *value = Some(p);
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn sigma_plot(ui: &mut egui::Ui, sig: &[f64]) {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+    if sig.len() < 2 {
+        return;
+    }
+    let n = (sig.len() - 1) as f32;
+    let pts: Vec<egui::Pos2> = sig
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            egui::pos2(
+                rect.left() + 4.0 + (rect.width() - 8.0) * i as f32 / n,
+                rect.bottom() - 4.0 - (rect.height() - 8.0) * *s as f32,
+            )
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        pts.clone(),
+        egui::Stroke::new(1.5, Color32::from_rgb(230, 140, 50)),
+    ));
+    for p in &pts {
+        painter.circle_filled(*p, 1.8, Color32::from_rgb(230, 140, 50));
+    }
+    resp.on_hover_text("Rauschstufen σ pro Schritt (links 1 = Rauschen, rechts 0 = fertig)");
+}
+
+fn replace_lora_weight(prompt_text: &str, name: &str, w: f32) -> String {
+    rewrite_lora(prompt_text, name, Some(w))
+}
+
+fn remove_lora(prompt_text: &str, name: &str) -> String {
+    rewrite_lora(prompt_text, name, None)
+}
+
+fn rewrite_lora(text: &str, name: &str, w: Option<f32>) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<lora:") {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('>') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let tag = &rest[start..start + end + 1];
+        let tag_name = tag[6..tag.len() - 1].split(':').next().unwrap_or("");
+        if tag_name.eq_ignore_ascii_case(name) {
+            if let Some(w) = w {
+                out.push_str(&prompt::lora_tag(tag_name, w));
+            }
+        } else {
+            out.push_str(tag);
+        }
+        rest = &rest[start + end + 1..];
+    }
+    out.push_str(rest);
+    if w.is_none() {
+        out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    out
+}
+
+fn serde_json_params(p: &GenerationParams) -> String {
+    serde_json::to_string_pretty(p).unwrap_or_default()
+}
+
+fn open_path(p: &Path) {
+    let _ = std::fs::create_dir_all(p);
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(p).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(p).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_lora_tags() {
+        let p = "cat <lora:a:1> dog <lora:b:0.5>";
+        assert_eq!(
+            replace_lora_weight(p, "a", 0.7),
+            "cat <lora:a:0.7> dog <lora:b:0.5>"
+        );
+        assert_eq!(remove_lora(p, "b"), "cat <lora:a:1> dog");
+    }
+}

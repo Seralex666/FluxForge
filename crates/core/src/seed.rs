@@ -15,7 +15,9 @@ pub fn resolve(seed: i64) -> u64 {
 
 /// Seeds aller Bilder eines Auftrags (Index = Durchlauf * batch_size + Bild).
 pub fn all_seeds(base: u64, batch_count: u32, batch_size: u32) -> Vec<u64> {
-    (0..(batch_count as u64 * batch_size as u64)).map(|i| base.wrapping_add(i)).collect()
+    (0..(batch_count as u64 * batch_size as u64))
+        .map(|i| base.wrapping_add(i))
+        .collect()
 }
 
 #[cfg(test)]

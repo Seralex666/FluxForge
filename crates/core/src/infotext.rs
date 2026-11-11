@@ -29,7 +29,10 @@ pub fn create(p: &GenerationParams, seed: u64, extra: &ExtraInfo) -> String {
         ("Sampler".into(), p.sampler.label().into()),
         ("Schedule type".into(), p.scheduler.label().into()),
         ("CFG scale".into(), trim_float(p.cfg_scale)),
-        ("Distilled CFG Scale".into(), trim_float(p.distilled_cfg_scale)),
+        (
+            "Distilled CFG Scale".into(),
+            trim_float(p.distilled_cfg_scale),
+        ),
         ("Seed".into(), seed.to_string()),
         ("Size".into(), format!("{}x{}", p.width, p.height)),
     ];
@@ -56,7 +59,10 @@ pub fn create(p: &GenerationParams, seed: u64, extra: &ExtraInfo) -> String {
             .join(", ");
         fields.push(("Lora hashes".into(), v));
     }
-    fields.push(("Version".into(), format!("FluxForge {}", env!("CARGO_PKG_VERSION"))));
+    fields.push((
+        "Version".into(),
+        format!("FluxForge {}", env!("CARGO_PKG_VERSION")),
+    ));
 
     let line = fields
         .into_iter()
@@ -91,7 +97,9 @@ pub fn parse(text: &str, base: &GenerationParams) -> GenerationParams {
         return p;
     }
     // Letzte Zeile mit „Steps:“ ist die Parameterzeile.
-    let param_idx = lines.iter().rposition(|l| l.trim_start().starts_with("Steps:"));
+    let param_idx = lines
+        .iter()
+        .rposition(|l| l.trim_start().starts_with("Steps:"));
     let (text_lines, param_line) = match param_idx {
         Some(i) => (&lines[..i], Some(lines[i])),
         None => (&lines[..], None),
@@ -117,9 +125,13 @@ pub fn parse(text: &str, base: &GenerationParams) -> GenerationParams {
             match k.as_str() {
                 "Steps" => p.steps = v.parse().unwrap_or(p.steps),
                 "Sampler" => p.sampler = SamplerKind::from_label(&v).unwrap_or(p.sampler),
-                "Schedule type" => p.scheduler = SchedulerKind::from_label(&v).unwrap_or(p.scheduler),
+                "Schedule type" => {
+                    p.scheduler = SchedulerKind::from_label(&v).unwrap_or(p.scheduler)
+                }
                 "CFG scale" => p.cfg_scale = v.parse().unwrap_or(p.cfg_scale),
-                "Distilled CFG Scale" => p.distilled_cfg_scale = v.parse().unwrap_or(p.distilled_cfg_scale),
+                "Distilled CFG Scale" => {
+                    p.distilled_cfg_scale = v.parse().unwrap_or(p.distilled_cfg_scale)
+                }
                 "Seed" => p.seed = v.parse().unwrap_or(p.seed),
                 "Size" => {
                     if let Some((w, h)) = v.split_once('x') {

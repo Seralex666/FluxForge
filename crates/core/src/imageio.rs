@@ -7,7 +7,12 @@ use std::path::Path;
 
 /// Speichert ein Bild. PNG bekommt den Infotext als `parameters`-Textchunk
 /// (genau wie Forge). Bei JPEG/WebP wird der Infotext in eine `.txt` geschrieben.
-pub fn save_image(img: &RgbImage, path: &Path, infotext: &str, out: &OutputSettings) -> anyhow::Result<()> {
+pub fn save_image(
+    img: &RgbImage,
+    path: &Path,
+    infotext: &str,
+    out: &OutputSettings,
+) -> anyhow::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -15,7 +20,8 @@ pub fn save_image(img: &RgbImage, path: &Path, infotext: &str, out: &OutputSetti
         ImageFormat::Png => save_png(img, path, infotext)?,
         ImageFormat::Jpeg => {
             let f = BufWriter::new(std::fs::File::create(path)?);
-            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(f, out.quality.clamp(1, 100));
+            let enc =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(f, out.quality.clamp(1, 100));
             img.write_with_encoder(enc)?;
         }
         ImageFormat::Webp => {
@@ -82,9 +88,15 @@ mod tests {
         let p = std::env::temp_dir().join(format!("ff_png_{}.png", std::process::id()));
         let img = RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]));
         save_png(&img, &p, "a cat\nSteps: 20, Seed: 1").unwrap();
-        assert_eq!(read_png_infotext(&p).unwrap().as_deref(), Some("a cat\nSteps: 20, Seed: 1"));
+        assert_eq!(
+            read_png_infotext(&p).unwrap().as_deref(),
+            Some("a cat\nSteps: 20, Seed: 1")
+        );
         save_png(&img, &p, "Füchse im Schnee\nSteps: 20").unwrap();
-        assert_eq!(read_png_infotext(&p).unwrap().as_deref(), Some("Füchse im Schnee\nSteps: 20"));
+        assert_eq!(
+            read_png_infotext(&p).unwrap().as_deref(),
+            Some("Füchse im Schnee\nSteps: 20")
+        );
         let _ = std::fs::remove_file(&p);
     }
 }

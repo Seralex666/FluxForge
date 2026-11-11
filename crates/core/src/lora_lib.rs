@@ -19,15 +19,31 @@ pub const PREVIEW_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 /// Forge-kompatible Sidecar-Metadaten (`<name>.json`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserMetadata {
-    #[serde(rename = "description", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "description",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub description: String,
-    #[serde(rename = "sd version", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "sd version",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub sd_version: String,
-    #[serde(rename = "activation text", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "activation text",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub activation_text: String,
     #[serde(rename = "preferred weight", default)]
     pub preferred_weight: f32,
-    #[serde(rename = "negative text", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "negative text",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub negative_text: String,
     #[serde(rename = "notes", default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
@@ -84,11 +100,18 @@ impl LoraEntry {
     }
 
     pub fn default_weight(&self) -> f32 {
-        if self.user.preferred_weight > 0.0 { self.user.preferred_weight } else { 1.0 }
+        if self.user.preferred_weight > 0.0 {
+            self.user.preferred_weight
+        } else {
+            1.0
+        }
     }
 
     pub fn save_user_metadata(&self) -> anyhow::Result<()> {
-        std::fs::write(self.sidecar_json(), serde_json::to_string_pretty(&self.user)?)?;
+        std::fs::write(
+            self.sidecar_json(),
+            serde_json::to_string_pretty(&self.user)?,
+        )?;
         Ok(())
     }
 }
@@ -98,7 +121,10 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<LoraEntry> {
     let mut out = Vec::new();
     for root in dirs {
         for path in walk(root, 8) {
-            let is_lora = path.extension().map(|e| e.eq_ignore_ascii_case("safetensors")).unwrap_or(false);
+            let is_lora = path
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("safetensors"))
+                .unwrap_or(false);
             if !is_lora {
                 continue;
             }
@@ -108,12 +134,20 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<LoraEntry> {
             }
         }
     }
-    out.sort_by(|a, b| a.folder.cmp(&b.folder).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    out.sort_by(|a, b| {
+        a.folder
+            .cmp(&b.folder)
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     out
 }
 
 fn read_entry(root: &Path, path: &Path) -> anyhow::Result<LoraEntry> {
-    let name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let name = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
     let folder = path
         .parent()
         .and_then(|p| p.strip_prefix(root).ok())
@@ -126,13 +160,24 @@ fn read_entry(root: &Path, path: &Path) -> anyhow::Result<LoraEntry> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    Ok(LoraEntry { name, path: path.to_path_buf(), folder, size_bytes, preview: find_preview(path), user, train })
+    Ok(LoraEntry {
+        name,
+        path: path.to_path_buf(),
+        folder,
+        size_bytes,
+        preview: find_preview(path),
+        user,
+        train,
+    })
 }
 
 pub fn find_preview(lora_path: &Path) -> Option<PathBuf> {
     let stem = lora_path.with_extension("");
     for ext in PREVIEW_EXTS {
-        for cand in [stem.with_extension(ext), PathBuf::from(format!("{}.preview.{ext}", stem.display()))] {
+        for cand in [
+            stem.with_extension(ext),
+            PathBuf::from(format!("{}.preview.{ext}", stem.display())),
+        ] {
             if cand.is_file() {
                 return Some(cand);
             }
@@ -142,7 +187,9 @@ pub fn find_preview(lora_path: &Path) -> Option<PathBuf> {
 }
 
 /// JSON-Header einer safetensors-Datei lesen (ohne Tensordaten zu laden).
-pub fn read_safetensors_header(path: &Path) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+pub fn read_safetensors_header(
+    path: &Path,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
     let mut f = std::fs::File::open(path)?;
     let mut len = [0u8; 8];
     f.read_exact(&mut len)?;
@@ -159,10 +206,22 @@ pub fn read_safetensors_header(path: &Path) -> anyhow::Result<serde_json::Map<St
 
 fn train_info(header: &serde_json::Map<String, serde_json::Value>) -> TrainInfo {
     let meta = header.get("__metadata__").and_then(|m| m.as_object());
-    let get = |k: &str| meta.and_then(|m| m.get(k)).and_then(|v| v.as_str()).map(|s| s.to_string());
+    let get = |k: &str| {
+        meta.and_then(|m| m.get(k))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    };
     let tensor_names: Vec<&String> = header.keys().filter(|k| *k != "__metadata__").collect();
-    let flux_markers = ["double_blocks", "single_blocks", "transformer_blocks", "single_transformer_blocks"];
-    let detected = if tensor_names.iter().any(|k| flux_markers.iter().any(|m| k.contains(m))) {
+    let flux_markers = [
+        "double_blocks",
+        "single_blocks",
+        "transformer_blocks",
+        "single_transformer_blocks",
+    ];
+    let detected = if tensor_names
+        .iter()
+        .any(|k| flux_markers.iter().any(|m| k.contains(m)))
+    {
         LoraFamily::Flux
     } else if tensor_names.is_empty() {
         LoraFamily::Unknown
@@ -171,7 +230,9 @@ fn train_info(header: &serde_json::Map<String, serde_json::Value>) -> TrainInfo 
     };
 
     let mut top_tags = Vec::new();
-    if let Some(freq) = get("ss_tag_frequency").and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
+    if let Some(freq) =
+        get("ss_tag_frequency").and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+    {
         let mut acc: BTreeMap<String, u64> = BTreeMap::new();
         if let Some(sets) = freq.as_object() {
             for set in sets.values() {
@@ -183,7 +244,7 @@ fn train_info(header: &serde_json::Map<String, serde_json::Value>) -> TrainInfo 
             }
         }
         let mut v: Vec<_> = acc.into_iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
         v.truncate(20);
         top_tags = v;
     }
@@ -265,9 +326,13 @@ mod tests {
             serde_json::json!({"ss_network_dim":"16","ss_tag_frequency":"{\"a\":{\"neon\":5,\"city\":2}}"}),
         );
         std::fs::write(sub.join("neon.preview.png"), b"x").unwrap();
-        std::fs::write(sub.join("neon.json"), r#"{"activation text":"neon style","preferred weight":0.8,"custom":1}"#).unwrap();
+        std::fs::write(
+            sub.join("neon.json"),
+            r#"{"activation text":"neon style","preferred weight":0.8,"custom":1}"#,
+        )
+        .unwrap();
 
-        let list = scan(&[dir.clone()]);
+        let list = scan(std::slice::from_ref(&dir));
         assert_eq!(list.len(), 1);
         let e = &list[0];
         assert_eq!(e.name, "neon");

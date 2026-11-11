@@ -72,7 +72,12 @@ pub fn sigmas(kind: SchedulerKind, steps: usize, mu: f64) -> Vec<f64> {
             // beta_scheduler: Quantile der Beta(0.6, 0.6)-Verteilung.
             (0..n)
                 .map(|i| {
-                    let x = 1.0 - if n == 1 { 0.0 } else { i as f64 / (n - 1) as f64 };
+                    let x = 1.0
+                        - if n == 1 {
+                            0.0
+                        } else {
+                            i as f64 / (n - 1) as f64
+                        };
                     let t = beta_ppf(x, 0.6, 0.6);
                     sigma_min + t * (sigma_max - sigma_min)
                 })
@@ -106,7 +111,9 @@ fn linspace(a: f64, b: f64, n: usize) -> Vec<f64> {
     if n == 1 {
         return vec![a];
     }
-    (0..n).map(|i| a + (b - a) * i as f64 / (n - 1) as f64).collect()
+    (0..n)
+        .map(|i| a + (b - a) * i as f64 / (n - 1) as f64)
+        .collect()
 }
 
 // ---------- Beta-Verteilung (Quantilfunktion) ohne externe Abhängigkeit ----------

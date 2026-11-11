@@ -56,6 +56,7 @@ pub enum LoraPreviewMode {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct ModelPaths {
     /// FLUX.1-dev Transformer: `.safetensors` (bf16/fp16/fp8) oder `.gguf`.
     pub flux: Option<PathBuf>,
@@ -67,12 +68,6 @@ pub struct ModelPaths {
     pub vae: Option<PathBuf>,
     /// Ordner mit LoRAs (rekursiv durchsucht).
     pub lora_dirs: Vec<PathBuf>,
-}
-
-impl Default for ModelPaths {
-    fn default() -> Self {
-        Self { flux: None, t5: None, clip_l: None, vae: None, lora_dirs: Vec::new() }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -188,7 +183,10 @@ impl AppConfig {
         let mut log = Vec::new();
         let candidates = [forge_root.to_path_buf(), forge_root.join("webui")];
         let Some(base) = candidates.iter().find(|p| p.join("models").is_dir()) else {
-            log.push(format!("Kein models-Ordner unter {} gefunden", forge_root.display()));
+            log.push(format!(
+                "Kein models-Ordner unter {} gefunden",
+                forge_root.display()
+            ));
             return log;
         };
         let models = base.join("models");
@@ -197,16 +195,22 @@ impl AppConfig {
             let d = models.join(dir);
             let mut hits: Vec<PathBuf> = walk(&d, 3)
                 .into_iter()
-                .filter(|p| p.file_name().map(|n| pred(&n.to_string_lossy().to_lowercase())).unwrap_or(false))
+                .filter(|p| {
+                    p.file_name()
+                        .map(|n| pred(&n.to_string_lossy().to_lowercase()))
+                        .unwrap_or(false)
+                })
                 .collect();
             hits.sort();
             hits.into_iter().next()
         };
 
         if self.models.flux.is_none() {
-            self.models.flux = find("Stable-diffusion", &|n| n.contains("flux") && n.contains("dev") && is_model(n))
-                .or_else(|| find("unet", &|n| n.contains("flux") && is_model(n)))
-                .or_else(|| find("diffusion_models", &|n| n.contains("flux") && is_model(n)));
+            self.models.flux = find("Stable-diffusion", &|n| {
+                n.contains("flux") && n.contains("dev") && is_model(n)
+            })
+            .or_else(|| find("unet", &|n| n.contains("flux") && is_model(n)))
+            .or_else(|| find("diffusion_models", &|n| n.contains("flux") && is_model(n)));
         }
         if self.models.t5.is_none() {
             self.models.t5 = find("text_encoder", &|n| n.contains("t5") && is_model(n))
@@ -217,7 +221,9 @@ impl AppConfig {
                 .or_else(|| find("clip", &|n| n.contains("clip_l") && is_model(n)));
         }
         if self.models.vae.is_none() {
-            self.models.vae = find("VAE", &|n| (n.starts_with("ae") || n.contains("flux")) && is_model(n));
+            self.models.vae = find("VAE", &|n| {
+                (n.starts_with("ae") || n.contains("flux")) && is_model(n)
+            });
         }
         let lora = models.join("Lora");
         if lora.is_dir() && !self.models.lora_dirs.contains(&lora) {
@@ -256,7 +262,9 @@ fn is_writable(dir: &Path) -> bool {
 /// Dateien rekursiv auflisten (begrenzte Tiefe).
 pub fn walk(dir: &Path, depth: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
@@ -277,7 +285,8 @@ mod tests {
     #[test]
     fn toml_roundtrip() {
         let mut c = AppConfig::default();
-        c.models.flux = Some("D:/_AI/Forge WebUI/webui/models/Stable-diffusion/flux1-dev.safetensors".into());
+        c.models.flux =
+            Some("D:/_AI/Forge WebUI/webui/models/Stable-diffusion/flux1-dev.safetensors".into());
         c.last_params.prompt = "test".into();
         let s = toml::to_string_pretty(&c).unwrap();
         let back: AppConfig = toml::from_str(&s).unwrap();
@@ -300,7 +309,11 @@ mod tests {
         }
         let mut c = AppConfig::default();
         c.import_forge(&tmp);
-        assert!(c.models.flux.unwrap().ends_with("flux1-dev-fp8.safetensors"));
+        assert!(c
+            .models
+            .flux
+            .unwrap()
+            .ends_with("flux1-dev-fp8.safetensors"));
         assert!(c.models.t5.unwrap().ends_with("t5xxl_fp16.safetensors"));
         assert!(c.models.clip_l.unwrap().ends_with("clip_l.safetensors"));
         assert!(c.models.vae.unwrap().ends_with("ae.safetensors"));

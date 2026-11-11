@@ -113,7 +113,9 @@ pub fn sanitize(s: &str) -> String {
 
 /// Nächste freie fortlaufende Nummer im Ordner (wie Forge: 5-stelliges Präfix).
 pub fn next_sequence(dir: &Path) -> u32 {
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
     rd.filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
@@ -139,7 +141,14 @@ pub fn target_path(
         out_dir.join(expand(dir_pattern, ctx))
     };
     let seq = next_sequence(&dir);
-    let stem = expand(if file_pattern.trim().is_empty() { "[seed]" } else { file_pattern }, ctx);
+    let stem = expand(
+        if file_pattern.trim().is_empty() {
+            "[seed]"
+        } else {
+            file_pattern
+        },
+        ctx,
+    );
     dir.join(format!("{seq:05}-{stem}.{ext}"))
 }
 
@@ -163,9 +172,15 @@ mod tests {
     #[test]
     fn expands_tokens() {
         let p = GenerationParams::default();
-        let s = expand("[seed]-[steps]-[sampler]-[width]x[height]-[batch_number]-[loras]", &ctx(&p));
+        let s = expand(
+            "[seed]-[steps]-[sampler]-[width]x[height]-[batch_number]-[loras]",
+            &ctx(&p),
+        );
         assert_eq!(s, "1234-20-Euler-896x1152-2-no-lora");
-        assert_eq!(expand("[prompt_words]", &ctx(&p)), "a red fox in the snow cinematic light");
+        assert_eq!(
+            expand("[prompt_words]", &ctx(&p)),
+            "a red fox in the snow cinematic light"
+        );
         assert_eq!(expand("[unknown]", &ctx(&p)), "[unknown]");
     }
 
