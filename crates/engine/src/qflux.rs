@@ -17,6 +17,50 @@ use candle_nn::{LayerNorm, RmsNorm};
 use candle_transformers::models::flux::model::{Config, EmbedNd};
 use candle_transformers::quantized_var_builder::VarBuilder;
 
+/// Optionales Profiling (nur für Messungen, z. B. `examples/bench.rs`): synchronisiert
+/// die GPU vor/nach jedem Abschnitt und summiert die Zeiten je Kategorie.
+pub mod prof {
+    use candle_core::{Device, Result};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    pub const NAMES: [&str; 3] = ["Matrixprodukte (GGUF)", "Attention", "RoPE"];
+    pub const MATMUL: usize = 0;
+    pub const ATTN: usize = 1;
+    pub const ROPE: usize = 2;
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    static TIMES: Mutex<[(f64, u64); 3]> = Mutex::new([(0.0, 0); 3]);
+
+    pub fn enable(on: bool) {
+        ON.store(on, Ordering::Relaxed);
+    }
+
+    pub fn reset() {
+        *TIMES.lock().expect("lock") = [(0.0, 0); 3];
+    }
+
+    /// (Sekunden, Aufrufe) je Kategorie; der Rest ergibt sich aus der Gesamtzeit.
+    pub fn snapshot() -> [(f64, u64); 3] {
+        *TIMES.lock().expect("lock")
+    }
+
+    pub fn time<T>(cat: usize, dev: &Device, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !ON.load(Ordering::Relaxed) {
+            return f();
+        }
+        dev.synchronize()?;
+        let t = Instant::now();
+        let r = f()?;
+        dev.synchronize()?;
+        let mut g = TIMES.lock().expect("lock");
+        g[cat].0 += t.elapsed().as_secs_f64();
+        g[cat].1 += 1;
+        Ok(r)
+    }
+}
+
 /// Ab so vielen Ausgabe-Elementen wird ein Matrixprodukt in Zeilenblöcke geteilt.
 /// (Der GGUF-Kernel schreibt sein Ergebnis zuerst in f32 – bei 1 MP sonst ~400 MB am Stück.)
 const SPLIT_ELEMS: usize = 24 * 1024 * 1024;
@@ -33,6 +77,12 @@ struct Linear {
 
 impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        prof::time(prof::MATMUL, x.device(), || self.forward_inner(x))
+    }
+}
+
+impl Linear {
+    fn forward_inner(&self, x: &Tensor) -> Result<Tensor> {
         let x = if x.is_contiguous() {
             x.clone()
         } else {
@@ -143,13 +193,17 @@ fn apply_rope(x: &Tensor, freq_cis: &Tensor) -> Result<Tensor> {
 /// `pe` ist f32: RoPE wird wie im BFL-Original in f32 angewendet, dann zurück in die Rechen-dtype.
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor, pe: &Tensor) -> Result<Tensor> {
     let dt = q.dtype();
-    let q = apply_rope(&q.to_dtype(DType::F32)?, pe)?
-        .to_dtype(dt)?
-        .contiguous()?;
-    let k = apply_rope(&k.to_dtype(DType::F32)?, pe)?
-        .to_dtype(dt)?
-        .contiguous()?;
-    let x = scaled_dot_product_attention(&q, &k, v)?;
+    let dev = q.device();
+    let (q, k) = prof::time(prof::ROPE, dev, || {
+        let q = apply_rope(&q.to_dtype(DType::F32)?, pe)?
+            .to_dtype(dt)?
+            .contiguous()?;
+        let k = apply_rope(&k.to_dtype(DType::F32)?, pe)?
+            .to_dtype(dt)?
+            .contiguous()?;
+        Ok((q, k))
+    })?;
+    let x = prof::time(prof::ATTN, dev, || scaled_dot_product_attention(&q, &k, v))?;
     x.transpose(1, 2)?.flatten_from(2)
 }
 
