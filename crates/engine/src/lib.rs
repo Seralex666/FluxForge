@@ -9,6 +9,7 @@
 //! Alle Ereignisse (Status, Schritt mit Vorschau, fertiges Bild) gehen über
 //! einen Callback raus; die UI läuft dadurch nie blockiert.
 
+pub mod gpu;
 pub mod lora;
 pub mod preview;
 pub mod qflux;
@@ -184,6 +185,7 @@ impl Engine {
         self.flux = None;
         self.text = None;
         self.vae = None;
+        gpu::release(&self.device);
     }
 
     pub fn run(&mut self, job: &Job, ctl: &Control, emit: &mut dyn FnMut(Event)) -> Result<()> {
@@ -208,9 +210,11 @@ impl Engine {
         };
         if self.perf.offload_text_encoders && self.text.is_some() {
             self.text = None;
-            emit(Event::Status(
-                "Text-Encoder entladen (VRAM frei für FLUX)".into(),
-            ));
+            gpu::release(&self.device);
+            emit(Event::Status(format!(
+                "Text-Encoder entladen{}",
+                self.vram_note()
+            )));
         }
 
         // ---- 2. FLUX laden ----
@@ -225,6 +229,7 @@ impl Engine {
         );
         if self.flux.as_ref().map(|f| f.key != key).unwrap_or(true) {
             self.flux = None; // erst freigeben, dann neu laden
+            gpu::release(&self.device);
             emit(Event::Status(format!(
                 "Lade FLUX: {}",
                 file_name(&flux_path)
@@ -232,8 +237,9 @@ impl Engine {
             let t = Instant::now();
             self.flux = Some(self.load_flux(&flux_path, &unet_loras, key, emit)?);
             emit(Event::Status(format!(
-                "FLUX geladen in {:.1} s",
-                t.elapsed().as_secs_f64()
+                "FLUX geladen in {:.1} s{}",
+                t.elapsed().as_secs_f64(),
+                self.vram_note()
             )));
         }
         self.ensure_vae(emit)?;
@@ -321,6 +327,7 @@ impl Engine {
                 ));
             }
             self.text = None;
+            gpu::release(&self.device);
             emit(Event::Status("Lade Text-Encoder (T5-XXL + CLIP-L)…".into()));
             let files: Vec<(lora::LoraFile, f32)> = te_loras
                 .iter()
@@ -366,7 +373,7 @@ impl Engine {
                 &self.device,
             )
             .with_context(|| format!("GGUF laden: {}", path.display()))?;
-            let model = qflux::Flux::new(&cfg, vb)?;
+            let model = qflux::Flux::new(&cfg, self.quant_dtype(), vb)?;
             return Ok(LoadedFlux {
                 key,
                 model: FluxModel::Quantized(model),
@@ -459,7 +466,7 @@ impl Engine {
                 &self.device,
             )
             .with_context(|| format!("GGUF laden: {}", file.display()))?;
-            let model = qflux::Flux::new(&cfg, vb)?;
+            let model = qflux::Flux::new(&cfg, self.quant_dtype(), vb)?;
             return Ok(LoadedFlux {
                 key,
                 model: FluxModel::Quantized(model),
@@ -473,6 +480,23 @@ impl Engine {
             model: FluxModel::Full(model),
             in_dtype: self.dtype,
         })
+    }
+
+    /// Rechen-dtype des quantisierten Modells: auf der GPU wie eingestellt (bf16),
+    /// auf der CPU f32 (die CPU-Kernel für GGUF können nur f32).
+    fn quant_dtype(&self) -> DType {
+        if self.device.is_cpu() {
+            DType::F32
+        } else {
+            self.dtype
+        }
+    }
+
+    /// „ · VRAM frei x / y GB“ (leer auf der CPU) – für Statusmeldungen.
+    fn vram_note(&self) -> String {
+        gpu::describe(&self.device)
+            .map(|d| format!(" · {d}"))
+            .unwrap_or_default()
     }
 
     fn cache_dir(&self) -> PathBuf {
@@ -574,9 +598,7 @@ impl Engine {
                 first
                     .and_then(|d| match preview_mode {
                         PreviewMethod::FullVae => vae.and_then(|(v, vd, vdt)| {
-                            d.to_device(vd)
-                                .and_then(|d| d.to_dtype(vdt))
-                                .and_then(|d| v.decode(&d))
+                            vae_decode(v, vd, vdt, &d)
                                 .and_then(|i| preview::decoded_to_images(&i))
                                 .ok()
                         }),
@@ -586,6 +608,11 @@ impl Engine {
             } else {
                 None
             };
+            if s.step == 0 {
+                if let Some(d) = gpu::describe(dev) {
+                    log::info!("Nach Schritt 1: {d}");
+                }
+            }
             emit(Event::Step {
                 first_image,
                 step: s.step + 1,
@@ -617,12 +644,43 @@ impl Engine {
         let mut images = Vec::with_capacity(b);
         // Einzeln dekodieren: spart VRAM bei großen Batches.
         for i in 0..b {
-            let l = latent.narrow(0, i, 1)?.to_device(vdev)?.to_dtype(vdt)?;
-            let img = vae.decode(&l)?;
+            let img = vae_decode(vae, vdev, vdt, &latent.narrow(0, i, 1)?)?;
             images.extend(preview::decoded_to_images(&img)?);
         }
         Ok((images, stopped))
     }
+}
+
+/// VAE-Dekodierung; gekachelt, wenn der freie VRAM für das ganze Bild nicht reicht
+/// (sonst lagert Windows in den System-RAM aus und alles wird extrem langsam).
+fn vae_decode(
+    vae: &flux::autoencoder::AutoEncoder,
+    dev: &Device,
+    dt: DType,
+    latent: &Tensor,
+) -> candle_core::Result<Tensor> {
+    let l = latent.to_device(dev)?.to_dtype(dt)?;
+    let (_, _, lh, lw) = l.dims4()?;
+    let dec = |x: &Tensor| vae.decode(x);
+    let Some((free, _)) = gpu::mem_info(dev) else {
+        return vae.decode(&l);
+    };
+    // Grobe Schätzung des Spitzenbedarfs: Feature-Maps (128 Kanäle, f32 in GroupNorm)
+    // in voller Auflösung plus Attention-Matrix im Mittelblock.
+    let px = lh * lw * 64;
+    let tokens = lh * lw;
+    let need = px * 128 * 4 * 3 + tokens * tokens * dt.size_in_bytes() * 2;
+    let reserve = 512 << 20;
+    if free > need + reserve {
+        return vae.decode(&l);
+    }
+    let tile = if free > (1536 << 20) { 80 } else { 48 };
+    log::info!(
+        "VAE gekachelt ({tile}er Kacheln): frei {} MB, geschätzt nötig {} MB",
+        free >> 20,
+        need >> 20
+    );
+    preview::decode_tiled(&dec, &l, tile, 16)
 }
 
 /// Rauschen (B, 16, lh, lw) – jedes Bild mit eigenem Seed (ChaCha8, Box-Muller-frei).
@@ -839,7 +897,7 @@ mod e2e {
             quantize::quantize_to_gguf(&st, qt, &gguf, &|_, _| {})?;
             let qvb =
                 candle_transformers::quantized_var_builder::VarBuilder::from_gguf(&gguf, &dev)?;
-            qmodels.push((qflux::Flux::new(&tiny_cfg(), qvb)?, max_rel));
+            qmodels.push((qflux::Flux::new(&tiny_cfg(), DType::F32, qvb)?, max_rel));
         }
 
         let vb = VarBuilder::from_backend(Box::new(st), DType::F32, dev.clone());

@@ -5,35 +5,96 @@
 //! * Attention in Kopf-Gruppen (begrenzt den Speicher auf ~256 MB statt ~2 GB pro Bild)
 //! * Quantisierte Linear-Schichten machen ihre Eingabe zusammenhängend (`contiguous`);
 //!   das Original bricht sonst bei `narrow`/`i(..)`-Ausschnitten mit „not contiguous“ ab
+//! * Rechnen in bf16/f16 statt f32 (halber Aktivierungsspeicher, Tensor-Cores für die
+//!   Attention); RoPE wie bei BFL in f32
+//! * Große Matrixprodukte in Zeilenblöcken (kleinere Spitzen im VRAM)
 #![allow(clippy::too_many_arguments)]
 
 use candle_core as candle;
-use candle_core::{DType, IndexOp, Result, Tensor, D};
+use candle_core::quantized::QMatMul;
+use candle_core::{DType, IndexOp, Module, Result, Tensor, D};
 use candle_nn::{LayerNorm, RmsNorm};
 use candle_transformers::models::flux::model::{Config, EmbedNd};
-use candle_transformers::quantized_nn as qnn;
 use candle_transformers::quantized_var_builder::VarBuilder;
 
-/// Quantisierte Linear-Schicht, die nicht-zusammenhängende Eingaben akzeptiert.
-#[derive(Debug, Clone)]
-struct Linear(qnn::Linear);
+/// Ab so vielen Ausgabe-Elementen wird ein Matrixprodukt in Zeilenblöcke geteilt.
+/// (Der GGUF-Kernel schreibt sein Ergebnis zuerst in f32 – bei 1 MP sonst ~400 MB am Stück.)
+const SPLIT_ELEMS: usize = 24 * 1024 * 1024;
+const ROW_BLOCK: usize = 1536;
 
-impl candle::Module for Linear {
+/// Quantisierte Linear-Schicht: akzeptiert nicht-zusammenhängende Eingaben,
+/// rechnet in der Eingabe-dtype und teilt sehr große Produkte in Zeilenblöcke.
+#[derive(Debug, Clone)]
+struct Linear {
+    weight: QMatMul,
+    bias: Option<Tensor>,
+    out_dim: usize,
+}
+
+impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        if x.is_contiguous() {
-            self.0.forward(x)
+        let x = if x.is_contiguous() {
+            x.clone()
         } else {
-            self.0.forward(&x.contiguous()?)
+            x.contiguous()?
+        };
+        let dims = x.dims().to_vec();
+        let k = *dims.last().unwrap_or(&1);
+        let rows = x.elem_count() / k.max(1);
+        let y = if rows > ROW_BLOCK && rows * self.out_dim > SPLIT_ELEMS {
+            let x2 = x.reshape((rows, k))?;
+            let mut parts = Vec::with_capacity(rows.div_ceil(ROW_BLOCK));
+            let mut start = 0;
+            while start < rows {
+                let len = ROW_BLOCK.min(rows - start);
+                parts.push(self.weight.forward(&x2.narrow(0, start, len)?)?);
+                start += len;
+            }
+            let mut out_dims = dims;
+            out_dims.pop();
+            out_dims.push(self.out_dim);
+            Tensor::cat(&parts, 0)?.reshape(out_dims)?
+        } else {
+            self.weight.forward(&x)?
+        };
+        match &self.bias {
+            Some(b) => y.broadcast_add(b),
+            None => Ok(y),
         }
     }
 }
 
-fn linear(in_dim: usize, out_dim: usize, vb: VarBuilder) -> Result<Linear> {
-    Ok(Linear(qnn::linear(in_dim, out_dim, vb)?))
+fn linear_b(
+    in_dim: usize,
+    out_dim: usize,
+    bias: bool,
+    dt: DType,
+    vb: VarBuilder,
+) -> Result<Linear> {
+    let bias = if bias {
+        Some(
+            vb.get(out_dim, "bias")?
+                .dequantize(vb.device())?
+                .to_dtype(dt)?,
+        )
+    } else {
+        None
+    };
+    let w = vb.get((out_dim, in_dim), "weight")?;
+    let weight = match QMatMul::from_arc(w)? {
+        // Unquantisiert gespeicherte Matrizen (selten) in der Rechen-dtype halten.
+        QMatMul::Tensor(w) | QMatMul::TensorF16(w) => QMatMul::Tensor(w.to_dtype(dt)?),
+        q => q,
+    };
+    Ok(Linear {
+        weight,
+        bias,
+        out_dim,
+    })
 }
 
-fn linear_b(in_dim: usize, out_dim: usize, bias: bool, vb: VarBuilder) -> Result<Linear> {
-    Ok(Linear(qnn::linear_b(in_dim, out_dim, bias, vb)?))
+fn linear(in_dim: usize, out_dim: usize, dt: DType, vb: VarBuilder) -> Result<Linear> {
+    linear_b(in_dim, out_dim, true, dt, vb)
 }
 
 /// Attention in Kopf-Gruppen statt alles auf einmal: die volle (Köpfe × N × N)-Matrix
@@ -48,8 +109,8 @@ fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Te
     let k = k.flatten_to(batch_dims.len() - 1)?;
     let v = v.flatten_to(batch_dims.len() - 1)?;
     let (bh, n, _) = q.dims3()?;
-    // Ziel: Zwischenmatrix ≤ ~256 MB (f32).
-    let per_head = n * n * 4;
+    // Ziel: Zwischenmatrix ≤ ~256 MB.
+    let per_head = n * n * q.dtype().size_in_bytes();
     let chunk = (256 * 1024 * 1024 / per_head.max(1)).clamp(1, bh);
     let mut outs = Vec::with_capacity(bh.div_ceil(chunk));
     let mut start = 0;
@@ -79,9 +140,15 @@ fn apply_rope(x: &Tensor, freq_cis: &Tensor) -> Result<Tensor> {
     (fr0.broadcast_mul(&x0)? + fr1.broadcast_mul(&x1)?)?.reshape(dims.to_vec())
 }
 
+/// `pe` ist f32: RoPE wird wie im BFL-Original in f32 angewendet, dann zurück in die Rechen-dtype.
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor, pe: &Tensor) -> Result<Tensor> {
-    let q = apply_rope(q, pe)?.contiguous()?;
-    let k = apply_rope(k, pe)?.contiguous()?;
+    let dt = q.dtype();
+    let q = apply_rope(&q.to_dtype(DType::F32)?, pe)?
+        .to_dtype(dt)?
+        .contiguous()?;
+    let k = apply_rope(&k.to_dtype(DType::F32)?, pe)?
+        .to_dtype(dt)?
+        .contiguous()?;
     let x = scaled_dot_product_attention(&q, &k, v)?;
     x.transpose(1, 2)?.flatten_from(2)
 }
@@ -105,9 +172,12 @@ fn timestep_embedding(t: &Tensor, dim: usize, dtype: DType) -> Result<Tensor> {
     Ok(emb)
 }
 
-fn layer_norm(dim: usize, vb: VarBuilder) -> Result<LayerNorm> {
-    let ws = Tensor::ones(dim, DType::F32, vb.device())?;
-    Ok(LayerNorm::new_no_bias(ws, 1e-6))
+/// LayerNorm ohne lernbare Parameter. Mit (Null-)Bias, damit candle den schnellen
+/// fusionierten Kernel nimmt.
+fn layer_norm(dim: usize, dt: DType, vb: VarBuilder) -> Result<LayerNorm> {
+    let ws = Tensor::ones(dim, dt, vb.device())?;
+    let bs = Tensor::zeros(dim, dt, vb.device())?;
+    Ok(LayerNorm::new(ws, bs, 1e-6))
 }
 
 #[derive(Debug, Clone)]
@@ -117,9 +187,9 @@ pub struct MlpEmbedder {
 }
 
 impl MlpEmbedder {
-    fn new(in_sz: usize, h_sz: usize, vb: VarBuilder) -> Result<Self> {
-        let in_layer = linear(in_sz, h_sz, vb.pp("in_layer"))?;
-        let out_layer = linear(h_sz, h_sz, vb.pp("out_layer"))?;
+    fn new(in_sz: usize, h_sz: usize, dt: DType, vb: VarBuilder) -> Result<Self> {
+        let in_layer = linear(in_sz, h_sz, dt, vb.pp("in_layer"))?;
+        let out_layer = linear(h_sz, h_sz, dt, vb.pp("out_layer"))?;
         Ok(Self {
             in_layer,
             out_layer,
@@ -140,10 +210,16 @@ pub struct QkNorm {
 }
 
 impl QkNorm {
-    fn new(dim: usize, vb: VarBuilder) -> Result<Self> {
-        let query_norm = vb.get(dim, "query_norm.scale")?.dequantize(vb.device())?;
+    fn new(dim: usize, dt: DType, vb: VarBuilder) -> Result<Self> {
+        let query_norm = vb
+            .get(dim, "query_norm.scale")?
+            .dequantize(vb.device())?
+            .to_dtype(dt)?;
         let query_norm = RmsNorm::new(query_norm, 1e-6);
-        let key_norm = vb.get(dim, "key_norm.scale")?.dequantize(vb.device())?;
+        let key_norm = vb
+            .get(dim, "key_norm.scale")?
+            .dequantize(vb.device())?
+            .to_dtype(dt)?;
         let key_norm = RmsNorm::new(key_norm, 1e-6);
         Ok(Self {
             query_norm,
@@ -175,8 +251,8 @@ struct Modulation1 {
 }
 
 impl Modulation1 {
-    fn new(dim: usize, vb: VarBuilder) -> Result<Self> {
-        let lin = linear(dim, 3 * dim, vb.pp("lin"))?;
+    fn new(dim: usize, dt: DType, vb: VarBuilder) -> Result<Self> {
+        let lin = linear(dim, 3 * dim, dt, vb.pp("lin"))?;
         Ok(Self { lin })
     }
 
@@ -203,8 +279,8 @@ struct Modulation2 {
 }
 
 impl Modulation2 {
-    fn new(dim: usize, vb: VarBuilder) -> Result<Self> {
-        let lin = linear(dim, 6 * dim, vb.pp("lin"))?;
+    fn new(dim: usize, dt: DType, vb: VarBuilder) -> Result<Self> {
+        let lin = linear(dim, 6 * dim, dt, vb.pp("lin"))?;
         Ok(Self { lin })
     }
 
@@ -240,11 +316,17 @@ pub struct SelfAttention {
 }
 
 impl SelfAttention {
-    fn new(dim: usize, num_heads: usize, qkv_bias: bool, vb: VarBuilder) -> Result<Self> {
+    fn new(
+        dim: usize,
+        num_heads: usize,
+        qkv_bias: bool,
+        dt: DType,
+        vb: VarBuilder,
+    ) -> Result<Self> {
         let head_dim = dim / num_heads;
-        let qkv = linear_b(dim, dim * 3, qkv_bias, vb.pp("qkv"))?;
-        let norm = QkNorm::new(head_dim, vb.pp("norm"))?;
-        let proj = linear(dim, dim, vb.pp("proj"))?;
+        let qkv = linear_b(dim, dim * 3, qkv_bias, dt, vb.pp("qkv"))?;
+        let norm = QkNorm::new(head_dim, dt, vb.pp("norm"))?;
+        let proj = linear(dim, dim, dt, vb.pp("proj"))?;
         Ok(Self {
             qkv,
             norm,
@@ -279,9 +361,9 @@ struct Mlp {
 }
 
 impl Mlp {
-    fn new(in_sz: usize, mlp_sz: usize, vb: VarBuilder) -> Result<Self> {
-        let lin1 = linear(in_sz, mlp_sz, vb.pp("0"))?;
-        let lin2 = linear(mlp_sz, in_sz, vb.pp("2"))?;
+    fn new(in_sz: usize, mlp_sz: usize, dt: DType, vb: VarBuilder) -> Result<Self> {
+        let lin1 = linear(in_sz, mlp_sz, dt, vb.pp("0"))?;
+        let lin2 = linear(mlp_sz, in_sz, dt, vb.pp("2"))?;
         Ok(Self { lin1, lin2 })
     }
 }
@@ -307,19 +389,21 @@ pub struct DoubleStreamBlock {
 }
 
 impl DoubleStreamBlock {
-    fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &Config, dt: DType, vb: VarBuilder) -> Result<Self> {
         let h_sz = cfg.hidden_size;
         let mlp_sz = (h_sz as f64 * cfg.mlp_ratio) as usize;
-        let img_mod = Modulation2::new(h_sz, vb.pp("img_mod"))?;
-        let img_norm1 = layer_norm(h_sz, vb.pp("img_norm1"))?;
-        let img_attn = SelfAttention::new(h_sz, cfg.num_heads, cfg.qkv_bias, vb.pp("img_attn"))?;
-        let img_norm2 = layer_norm(h_sz, vb.pp("img_norm2"))?;
-        let img_mlp = Mlp::new(h_sz, mlp_sz, vb.pp("img_mlp"))?;
-        let txt_mod = Modulation2::new(h_sz, vb.pp("txt_mod"))?;
-        let txt_norm1 = layer_norm(h_sz, vb.pp("txt_norm1"))?;
-        let txt_attn = SelfAttention::new(h_sz, cfg.num_heads, cfg.qkv_bias, vb.pp("txt_attn"))?;
-        let txt_norm2 = layer_norm(h_sz, vb.pp("txt_norm2"))?;
-        let txt_mlp = Mlp::new(h_sz, mlp_sz, vb.pp("txt_mlp"))?;
+        let img_mod = Modulation2::new(h_sz, dt, vb.pp("img_mod"))?;
+        let img_norm1 = layer_norm(h_sz, dt, vb.pp("img_norm1"))?;
+        let img_attn =
+            SelfAttention::new(h_sz, cfg.num_heads, cfg.qkv_bias, dt, vb.pp("img_attn"))?;
+        let img_norm2 = layer_norm(h_sz, dt, vb.pp("img_norm2"))?;
+        let img_mlp = Mlp::new(h_sz, mlp_sz, dt, vb.pp("img_mlp"))?;
+        let txt_mod = Modulation2::new(h_sz, dt, vb.pp("txt_mod"))?;
+        let txt_norm1 = layer_norm(h_sz, dt, vb.pp("txt_norm1"))?;
+        let txt_attn =
+            SelfAttention::new(h_sz, cfg.num_heads, cfg.qkv_bias, dt, vb.pp("txt_attn"))?;
+        let txt_norm2 = layer_norm(h_sz, dt, vb.pp("txt_norm2"))?;
+        let txt_mlp = Mlp::new(h_sz, mlp_sz, dt, vb.pp("txt_mlp"))?;
         Ok(Self {
             img_mod,
             img_norm1,
@@ -392,15 +476,15 @@ pub struct SingleStreamBlock {
 }
 
 impl SingleStreamBlock {
-    fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &Config, dt: DType, vb: VarBuilder) -> Result<Self> {
         let h_sz = cfg.hidden_size;
         let mlp_sz = (h_sz as f64 * cfg.mlp_ratio) as usize;
         let head_dim = h_sz / cfg.num_heads;
-        let linear1 = linear(h_sz, h_sz * 3 + mlp_sz, vb.pp("linear1"))?;
-        let linear2 = linear(h_sz + mlp_sz, h_sz, vb.pp("linear2"))?;
-        let norm = QkNorm::new(head_dim, vb.pp("norm"))?;
-        let pre_norm = layer_norm(h_sz, vb.pp("pre_norm"))?;
-        let modulation = Modulation1::new(h_sz, vb.pp("modulation"))?;
+        let linear1 = linear(h_sz, h_sz * 3 + mlp_sz, dt, vb.pp("linear1"))?;
+        let linear2 = linear(h_sz + mlp_sz, h_sz, dt, vb.pp("linear2"))?;
+        let norm = QkNorm::new(head_dim, dt, vb.pp("norm"))?;
+        let pre_norm = layer_norm(h_sz, dt, vb.pp("pre_norm"))?;
+        let modulation = Modulation1::new(h_sz, dt, vb.pp("modulation"))?;
         Ok(Self {
             linear1,
             linear2,
@@ -440,10 +524,10 @@ pub struct LastLayer {
 }
 
 impl LastLayer {
-    fn new(h_sz: usize, p_sz: usize, out_c: usize, vb: VarBuilder) -> Result<Self> {
-        let norm_final = layer_norm(h_sz, vb.pp("norm_final"))?;
-        let linear_ = linear(h_sz, p_sz * p_sz * out_c, vb.pp("linear"))?;
-        let ada_ln_modulation = linear(h_sz, 2 * h_sz, vb.pp("adaLN_modulation.1"))?;
+    fn new(h_sz: usize, p_sz: usize, out_c: usize, dt: DType, vb: VarBuilder) -> Result<Self> {
+        let norm_final = layer_norm(h_sz, dt, vb.pp("norm_final"))?;
+        let linear_ = linear(h_sz, p_sz * p_sz * out_c, dt, vb.pp("linear"))?;
+        let ada_ln_modulation = linear(h_sz, 2 * h_sz, dt, vb.pp("adaLN_modulation.1"))?;
         Ok(Self {
             norm_final,
             linear: linear_,
@@ -473,34 +557,42 @@ pub struct Flux {
     double_blocks: Vec<DoubleStreamBlock>,
     single_blocks: Vec<SingleStreamBlock>,
     final_layer: LastLayer,
+    dtype: DType,
 }
 
 impl Flux {
-    pub fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
-        let img_in = linear(cfg.in_channels, cfg.hidden_size, vb.pp("img_in"))?;
-        let txt_in = linear(cfg.context_in_dim, cfg.hidden_size, vb.pp("txt_in"))?;
+    /// `dtype`: Rechengenauigkeit der Aktivierungen (bf16/f16 auf der GPU, f32 auf der CPU).
+    pub fn new(cfg: &Config, dtype: DType, vb: VarBuilder) -> Result<Self> {
+        let dt = dtype;
+        let img_in = linear(cfg.in_channels, cfg.hidden_size, dt, vb.pp("img_in"))?;
+        let txt_in = linear(cfg.context_in_dim, cfg.hidden_size, dt, vb.pp("txt_in"))?;
         let mut double_blocks = Vec::with_capacity(cfg.depth);
         let vb_d = vb.pp("double_blocks");
         for idx in 0..cfg.depth {
-            let db = DoubleStreamBlock::new(cfg, vb_d.pp(idx))?;
+            let db = DoubleStreamBlock::new(cfg, dt, vb_d.pp(idx))?;
             double_blocks.push(db)
         }
         let mut single_blocks = Vec::with_capacity(cfg.depth_single_blocks);
         let vb_s = vb.pp("single_blocks");
         for idx in 0..cfg.depth_single_blocks {
-            let sb = SingleStreamBlock::new(cfg, vb_s.pp(idx))?;
+            let sb = SingleStreamBlock::new(cfg, dt, vb_s.pp(idx))?;
             single_blocks.push(sb)
         }
-        let time_in = MlpEmbedder::new(256, cfg.hidden_size, vb.pp("time_in"))?;
-        let vector_in = MlpEmbedder::new(cfg.vec_in_dim, cfg.hidden_size, vb.pp("vector_in"))?;
+        let time_in = MlpEmbedder::new(256, cfg.hidden_size, dt, vb.pp("time_in"))?;
+        let vector_in = MlpEmbedder::new(cfg.vec_in_dim, cfg.hidden_size, dt, vb.pp("vector_in"))?;
         let guidance_in = if cfg.guidance_embed {
-            let mlp = MlpEmbedder::new(256, cfg.hidden_size, vb.pp("guidance_in"))?;
+            let mlp = MlpEmbedder::new(256, cfg.hidden_size, dt, vb.pp("guidance_in"))?;
             Some(mlp)
         } else {
             None
         };
-        let final_layer =
-            LastLayer::new(cfg.hidden_size, 1, cfg.in_channels, vb.pp("final_layer"))?;
+        let final_layer = LastLayer::new(
+            cfg.hidden_size,
+            1,
+            cfg.in_channels,
+            dt,
+            vb.pp("final_layer"),
+        )?;
         let pe_dim = cfg.hidden_size / cfg.num_heads;
         let pe_embedder = EmbedNd::new(pe_dim, cfg.theta, cfg.axes_dim.to_vec());
         Ok(Self {
@@ -513,6 +605,7 @@ impl Flux {
             double_blocks,
             single_blocks,
             final_layer,
+            dtype,
         })
     }
 }
@@ -535,13 +628,14 @@ impl candle_transformers::models::flux::WithForward for Flux {
         if img.rank() != 3 {
             candle::bail!("unexpected shape for img {:?}", img.shape())
         }
-        let dtype = img.dtype();
+        let dtype = self.dtype;
+        // Positionen in f32 (bf16 kann 0…127 nicht exakt mit Frequenzen multiplizieren).
         let pe = {
-            let ids = Tensor::cat(&[txt_ids, img_ids], 1)?;
+            let ids = Tensor::cat(&[txt_ids, img_ids], 1)?.to_dtype(DType::F32)?;
             ids.apply(&self.pe_embedder)?
         };
-        let mut txt = txt.apply(&self.txt_in)?;
-        let mut img = img.apply(&self.img_in)?;
+        let mut txt = txt.to_dtype(dtype)?.apply(&self.txt_in)?;
+        let mut img = img.to_dtype(dtype)?.apply(&self.img_in)?;
         let vec_ = timestep_embedding(timesteps, 256, dtype)?.apply(&self.time_in)?;
         let vec_ = match (self.guidance_in.as_ref(), guidance) {
             (Some(g_in), Some(guidance)) => {
@@ -549,7 +643,7 @@ impl candle_transformers::models::flux::WithForward for Flux {
             }
             _ => vec_,
         };
-        let vec_ = (vec_ + y.apply(&self.vector_in))?;
+        let vec_ = (vec_ + y.to_dtype(dtype)?.apply(&self.vector_in))?;
 
         // Double blocks
         for block in self.double_blocks.iter() {
