@@ -179,30 +179,38 @@ fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Te
     attn_scores.reshape(batch_dims)
 }
 
-fn apply_rope(x: &Tensor, freq_cis: &Tensor) -> Result<Tensor> {
-    let dims = x.dims();
-    let (b_sz, n_head, seq_len, n_embd) = x.dims4()?;
-    let x = x.reshape((b_sz, n_head, seq_len, n_embd / 2, 2))?;
-    let x0 = x.narrow(D::Minus1, 0, 1)?;
-    let x1 = x.narrow(D::Minus1, 1, 1)?;
-    let fr0 = freq_cis.get_on_dim(D::Minus1, 0)?;
-    let fr1 = freq_cis.get_on_dim(D::Minus1, 1)?;
-    (fr0.broadcast_mul(&x0)? + fr1.broadcast_mul(&x1)?)?.reshape(dims.to_vec())
+/// RoPE-Tabellen (f32, je (B, Token, Kopfdim/2)) für den fusionierten Kernel `rope_i`.
+struct Rope {
+    cos: Tensor,
+    sin: Tensor,
 }
 
-/// `pe` ist f32: RoPE wird wie im BFL-Original in f32 angewendet, dann zurück in die Rechen-dtype.
-fn attention(q: &Tensor, k: &Tensor, v: &Tensor, pe: &Tensor) -> Result<Tensor> {
-    let dt = q.dtype();
+impl Rope {
+    /// Aus der FLUX-Positionsmatrix (B, 1, T, D/2, 2, 2) = [[cos, -sin], [sin, cos]].
+    fn from_pe(pe: &Tensor) -> Result<Self> {
+        let pick = |row: usize| -> Result<Tensor> {
+            pe.narrow(4, row, 1)?
+                .narrow(5, 0, 1)?
+                .squeeze(5)?
+                .squeeze(4)?
+                .squeeze(1)?
+                .contiguous()
+        };
+        let (cos, sin) = (pick(0)?, pick(1)?);
+        Ok(Self { cos, sin })
+    }
+
+    /// Wie im BFL-Original in f32 rechnen, dann zurück in die Rechen-dtype.
+    fn apply(&self, x: &Tensor) -> Result<Tensor> {
+        let dt = x.dtype();
+        let x = x.to_dtype(DType::F32)?.contiguous()?;
+        candle_nn::rotary_emb::rope_i(&x, &self.cos, &self.sin)?.to_dtype(dt)
+    }
+}
+
+fn attention(q: &Tensor, k: &Tensor, v: &Tensor, pe: &Rope) -> Result<Tensor> {
     let dev = q.device();
-    let (q, k) = prof::time(prof::ROPE, dev, || {
-        let q = apply_rope(&q.to_dtype(DType::F32)?, pe)?
-            .to_dtype(dt)?
-            .contiguous()?;
-        let k = apply_rope(&k.to_dtype(DType::F32)?, pe)?
-            .to_dtype(dt)?
-            .contiguous()?;
-        Ok((q, k))
-    })?;
+    let (q, k) = prof::time(prof::ROPE, dev, || Ok((pe.apply(q)?, pe.apply(k)?)))?;
     let x = prof::time(prof::ATTN, dev, || scaled_dot_product_attention(&q, &k, v))?;
     x.transpose(1, 2)?.flatten_from(2)
 }
@@ -402,7 +410,7 @@ impl SelfAttention {
     }
 
     #[allow(unused)]
-    fn forward(&self, xs: &Tensor, pe: &Tensor) -> Result<Tensor> {
+    fn forward(&self, xs: &Tensor, pe: &Rope) -> Result<Tensor> {
         let (q, k, v) = self.qkv(xs)?;
         attention(&q, &k, &v, pe)?.apply(&self.proj)
     }
@@ -477,7 +485,7 @@ impl DoubleStreamBlock {
         img: &Tensor,
         txt: &Tensor,
         vec_: &Tensor,
-        pe: &Tensor,
+        pe: &Rope,
     ) -> Result<(Tensor, Tensor)> {
         let (img_mod1, img_mod2) = self.img_mod.forward(vec_)?; // shift, scale, gate
         let (txt_mod1, txt_mod2) = self.txt_mod.forward(vec_)?; // shift, scale, gate
@@ -551,7 +559,7 @@ impl SingleStreamBlock {
         })
     }
 
-    fn forward(&self, xs: &Tensor, vec_: &Tensor, pe: &Tensor) -> Result<Tensor> {
+    fn forward(&self, xs: &Tensor, vec_: &Tensor, pe: &Rope) -> Result<Tensor> {
         let mod_ = self.modulation.forward(vec_)?;
         let x_mod = mod_.scale_shift(&xs.apply(&self.pre_norm)?)?;
         let x_mod = x_mod.apply(&self.linear1)?;
@@ -686,7 +694,7 @@ impl candle_transformers::models::flux::WithForward for Flux {
         // Positionen in f32 (bf16 kann 0…127 nicht exakt mit Frequenzen multiplizieren).
         let pe = {
             let ids = Tensor::cat(&[txt_ids, img_ids], 1)?.to_dtype(DType::F32)?;
-            ids.apply(&self.pe_embedder)?
+            Rope::from_pe(&ids.apply(&self.pe_embedder)?)?
         };
         let mut txt = txt.to_dtype(dtype)?.apply(&self.txt_in)?;
         let mut img = img.to_dtype(dtype)?.apply(&self.img_in)?;
@@ -710,5 +718,39 @@ impl candle_transformers::models::flux::WithForward for Flux {
         }
         let img = img.i((.., txt.dim(1)?..))?.contiguous()?;
         self.final_layer.forward(&img, &vec_)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    /// Referenz: RoPE wie in candle/BFL (Matrixform) – der fusionierte Kernel muss gleich rechnen.
+    fn rope_reference(x: &Tensor, pe: &Tensor) -> Result<Tensor> {
+        let (b, h, t, d) = x.dims4()?;
+        let x = x.reshape((b, h, t, d / 2, 2))?;
+        let x0 = x.narrow(D::Minus1, 0, 1)?;
+        let x1 = x.narrow(D::Minus1, 1, 1)?;
+        let fr0 = pe.get_on_dim(D::Minus1, 0)?;
+        let fr1 = pe.get_on_dim(D::Minus1, 1)?;
+        (fr0.broadcast_mul(&x0)? + fr1.broadcast_mul(&x1)?)?.reshape((b, h, t, d))
+    }
+
+    #[test]
+    fn fused_rope_matches_reference() -> Result<()> {
+        let dev = Device::Cpu;
+        let t = 12;
+        let ids: Vec<f32> = (0..t)
+            .flat_map(|i| [0.0, (i / 4) as f32, (i % 4) as f32])
+            .collect();
+        let ids = Tensor::from_vec(ids, (1, t, 3), &dev)?;
+        let pe = EmbedNd::new(16, 10_000, vec![4, 6, 6]).forward(&ids)?;
+        let x = Tensor::randn(0f32, 1.0, (1, 3, t, 16), &dev)?;
+        let a = rope_reference(&x, &pe)?;
+        let b = Rope::from_pe(&pe)?.apply(&x)?;
+        let diff = (a - b)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(diff < 1e-5, "RoPE weicht ab: {diff}");
+        Ok(())
     }
 }
