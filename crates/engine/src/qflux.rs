@@ -63,8 +63,9 @@ pub mod prof {
 
 /// Ab so vielen Ausgabe-Elementen wird ein Matrixprodukt in Zeilenblöcke geteilt.
 /// (Der GGUF-Kernel schreibt sein Ergebnis zuerst in f32 – bei 1 MP sonst ~400 MB am Stück.)
-const SPLIT_ELEMS: usize = 24 * 1024 * 1024;
-const ROW_BLOCK: usize = 1536;
+/// Gilt auch für die Eingabe: der Kernel wandelt sie vorher nach f32 um.
+const SPLIT_ELEMS: usize = 16 * 1024 * 1024;
+const ROW_BLOCK: usize = 1024;
 
 /// Quantisierte Linear-Schicht: akzeptiert nicht-zusammenhängende Eingaben,
 /// rechnet in der Eingabe-dtype und teilt sehr große Produkte in Zeilenblöcke.
@@ -91,7 +92,8 @@ impl Linear {
         let dims = x.dims().to_vec();
         let k = *dims.last().unwrap_or(&1);
         let rows = x.elem_count() / k.max(1);
-        let y = if rows > ROW_BLOCK && rows * self.out_dim > SPLIT_ELEMS {
+        let big = rows * self.out_dim > SPLIT_ELEMS || rows * k > SPLIT_ELEMS / 2;
+        let y = if rows > ROW_BLOCK && big {
             let x2 = x.reshape((rows, k))?;
             let mut parts = Vec::with_capacity(rows.div_ceil(ROW_BLOCK));
             let mut start = 0;
@@ -606,9 +608,15 @@ impl SingleStreamBlock {
         let mod_ = self.modulation.forward(vec_)?;
         let x_mod = mod_.scale_shift(&xs.apply(&self.pre_norm)?)?;
         let x_mod = x_mod.apply(&self.linear1)?;
+        // MLP-Zweig und qkv sofort herauslösen, dann die große linear1-Ausgabe
+        // freigeben (spart ~190 MB VRAM während Attention und linear2).
+        let mlp = x_mod
+            .narrow(D::Minus1, 3 * self.h_sz, self.mlp_sz)?
+            .gelu()?;
         let qkv = x_mod.narrow(D::Minus1, 0, 3 * self.h_sz)?;
         let (b, l, _khd) = qkv.dims3()?;
         let qkv = qkv.reshape((b, l, 3, self.num_heads, ()))?;
+        drop(x_mod);
         let q = qkv
             .i((.., .., 0))?
             .contiguous()?
@@ -619,9 +627,8 @@ impl SingleStreamBlock {
             .apply(&self.norm.key_norm)?;
         let v = qkv.i((.., .., 2))?.transpose(1, 2)?;
         let (q, k) = (q.transpose(1, 2)?, k.transpose(1, 2)?);
-        let mlp = x_mod.narrow(D::Minus1, 3 * self.h_sz, self.mlp_sz)?;
         let attn = attention(&q, &k, &v, pe)?;
-        let output = Tensor::cat(&[attn, mlp.gelu()?], 2)?.apply(&self.linear2)?;
+        let output = Tensor::cat(&[attn, mlp], 2)?.apply(&self.linear2)?;
         xs + mod_.gate(&output)
     }
 }

@@ -244,6 +244,9 @@ impl Engine {
             )));
         }
         self.ensure_vae(emit)?;
+        // Reste früherer Aufträge (VAE, Vorschau) aus dem Speicherpool zurückgeben –
+        // auf 12-GB-Karten entscheidet das zwischen ~5 s und ~80 s pro Schritt.
+        gpu::release(&self.device);
 
         // ---- 3. Sampling ----
         let base_seed = seed::resolve(p.seed);
@@ -636,6 +639,13 @@ impl Engine {
                     log::info!("Nach Schritt 1: {d}");
                 }
             }
+            // Wird der VRAM knapp, ungenutzten Pool-Speicher zurückgeben, bevor
+            // Windows in den System-RAM auslagert.
+            if let Some((free, _)) = gpu::mem_info(dev) {
+                if free < LOW_VRAM {
+                    gpu::release(dev);
+                }
+            }
             emit(Event::Step {
                 first_image,
                 step: s.step + 1,
@@ -664,15 +674,20 @@ impl Engine {
             .as_ref()
             .map(|v| (&v.1, &v.2, v.3))
             .expect("geladen");
+        gpu::release(dev); // Platz für die VAE
         let mut images = Vec::with_capacity(b);
         // Einzeln dekodieren: spart VRAM bei großen Batches.
         for i in 0..b {
             let img = vae_decode(vae, vdev, vdt, &latent.narrow(0, i, 1)?)?;
             images.extend(preview::decoded_to_images(&img)?);
         }
+        gpu::release(dev);
         Ok((images, stopped))
     }
 }
+
+/// Unter so viel freiem VRAM wird nach einem Schritt der Speicherpool getrimmt.
+const LOW_VRAM: usize = 384 << 20;
 
 /// Quantisiert in einem Hintergrund-Thread und meldet den Fortschritt als Status.
 fn quantize_with_progress(

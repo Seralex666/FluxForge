@@ -75,6 +75,7 @@ fn main() -> Result<()> {
         gpu::describe(&dev).unwrap_or_default()
     );
 
+    fluxforge_engine::gpu::release(&dev);
     qflux::prof::reset();
     qflux::prof::enable(true);
     let total = step()?;
@@ -137,6 +138,8 @@ fn main() -> Result<()> {
                 attn_flops / s / 1e12
             );
         }
+        drop((q, k, v, reference));
+        fluxforge_engine::gpu::release(&dev);
         for imp in [AttnImpl::Softmax, AttnImpl::Flash] {
             fused::set(imp);
             let mut times = Vec::new();
