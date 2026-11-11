@@ -9,6 +9,7 @@
 //! Alle Ereignisse (Status, Schritt mit Vorschau, fertiges Bild) gehen über
 //! einen Callback raus; die UI läuft dadurch nie blockiert.
 
+pub mod fused;
 pub mod gpu;
 pub mod lora;
 pub mod preview;

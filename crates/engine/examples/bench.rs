@@ -98,6 +98,63 @@ fn main() -> Result<()> {
         rest / total * 100.0
     );
 
+    // Attention-Varianten: Genauigkeit gegen candle und Zeit (ein Block, 24 Köpfe).
+    if !dev.is_cpu() {
+        use fluxforge_engine::fused::{self, AttnImpl};
+        let tokens = n + 256;
+        let mk = |s: f64| -> Result<Tensor> {
+            Ok((Tensor::randn(0f32, 1.0, (24, tokens, 128), &dev)? * s)?.to_dtype(DType::F16)?)
+        };
+        let (q, k, v) = (mk(1.0 / (128f64).sqrt() * 3.0)?, mk(3.0)?, mk(1.0)?);
+        let reference = qflux::attention_3d(&q, &k, &v, AttnImpl::Candle)?.to_dtype(DType::F32)?;
+        let attn_flops = 4.0 * 24.0 * (tokens as f64).powi(2) * 128.0;
+        println!("Attention, 24 Köpfe × {tokens} Token:");
+        for imp in [AttnImpl::Candle, AttnImpl::Softmax, AttnImpl::Flash] {
+            let run = || qflux::attention_3d(&q, &k, &v, imp);
+            let out = match run() {
+                Ok(o) => o,
+                Err(e) => {
+                    println!("  {imp:?}: FEHLER {e}");
+                    continue;
+                }
+            };
+            let diff = (out.to_dtype(DType::F32)? - &reference)?;
+            let max = diff.abs()?.max_all()?.to_scalar::<f32>()?;
+            let rel = (diff.sqr()?.mean_all()?.to_scalar::<f32>()?
+                / reference.sqr()?.mean_all()?.to_scalar::<f32>()?)
+            .sqrt();
+            dev.synchronize()?;
+            let t = Instant::now();
+            for _ in 0..5 {
+                let _ = run()?;
+            }
+            dev.synchronize()?;
+            let s = t.elapsed().as_secs_f64() / 5.0;
+            println!(
+                "  {:<8} {:>7.2} ms  {:>5.1} TFLOPS  max. Abw. {max:.2e}  rel. {rel:.2e}",
+                format!("{imp:?}"),
+                s * 1e3,
+                attn_flops / s / 1e12
+            );
+        }
+        for imp in [AttnImpl::Softmax, AttnImpl::Flash] {
+            fused::set(imp);
+            let mut times = Vec::new();
+            for _ in 0..3 {
+                times.push(step()?);
+            }
+            println!(
+                "Schritt mit {imp:?}: {}",
+                times
+                    .iter()
+                    .map(|t| format!("{t:.2} s"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        fused::set(fused::DEFAULT);
+    }
+
     // Einzelbaustein: größte Matrix (single_blocks.0.linear1) mit allen Token.
     let tokens = n + 256;
     let qt = vb

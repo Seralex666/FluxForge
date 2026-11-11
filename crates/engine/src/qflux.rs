@@ -149,9 +149,9 @@ fn linear(in_dim: usize, out_dim: usize, dt: DType, vb: VarBuilder) -> Result<Li
 
 /// Attention in Kopf-Gruppen statt alles auf einmal: die volle (Köpfe × N × N)-Matrix
 /// wäre bei 1 MP ≈ 2 GB pro Bild und sprengt 12-GB-Karten.
-/// q ist bereits mit 1/√d skaliert. Auf der GPU in f16 (cuBLAS ist auf Ampere-GeForce
-/// in f16 ~1,7× schneller als in bf16; q/k sind normiert, Softmax-Gewichte ≤ 1 –
-/// kein Überlaufrisiko), Akkumulation in f32.
+/// q ist bereits mit 1/√d skaliert. Auf der GPU in f16 (Voraussetzung für die eigenen
+/// Kernel in `fused`; q/k sind normiert, Softmax-Gewichte ≤ 1 – kein Überlaufrisiko),
+/// Akkumulation in f32.
 fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     let mut batch_dims = q.dims().to_vec();
     batch_dims.pop();
@@ -159,8 +159,28 @@ fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Te
     let q = q.flatten_to(batch_dims.len() - 1)?;
     let k = k.flatten_to(batch_dims.len() - 1)?;
     let v = v.flatten_to(batch_dims.len() - 1)?;
+    let attn = attention_3d(&q, &k, &v, crate::fused::choice())?;
+    batch_dims.push(attn.dim(D::Minus2)?);
+    batch_dims.push(attn.dim(D::Minus1)?);
+    attn.reshape(batch_dims)
+}
+
+/// Attention auf (B·H, N, D) mit vorskaliertem q – in der gewählten Implementierung,
+/// bei Bedarf mit Rückfall auf candle. Öffentlich für Messungen (`examples/bench.rs`).
+pub fn attention_3d(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    imp: crate::fused::AttnImpl,
+) -> Result<Tensor> {
+    use crate::fused::AttnImpl;
+    if imp == AttnImpl::Flash {
+        if let Some(o) = crate::fused::flash_attn(q, k, v)? {
+            return Ok(o);
+        }
+    }
     let (bh, n, _) = q.dims3()?;
-    // Ziel: Zwischenmatrix ≤ ~256 MB.
+    // Zwischenmatrix ≤ ~256 MB.
     let per_head = n * n * q.dtype().size_in_bytes();
     let chunk = (256 * 1024 * 1024 / per_head.max(1)).clamp(1, bh);
     let mut outs = Vec::with_capacity(bh.div_ceil(chunk));
@@ -171,13 +191,15 @@ fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Te
         let kc = k.narrow(0, start, len)?;
         let vc = v.narrow(0, start, len)?;
         let w = qc.matmul(&kc.t()?)?;
-        outs.push(candle_nn::ops::softmax_last_dim(&w)?.matmul(&vc)?);
+        let p = if imp != AttnImpl::Candle && crate::fused::softmax_inplace(&w)? {
+            w
+        } else {
+            candle_nn::ops::softmax_last_dim(&w)?
+        };
+        outs.push(p.matmul(&vc)?);
         start += len;
     }
-    let attn_scores = Tensor::cat(&outs, 0)?;
-    batch_dims.push(attn_scores.dim(D::Minus2)?);
-    batch_dims.push(attn_scores.dim(D::Minus1)?);
-    attn_scores.reshape(batch_dims)
+    Tensor::cat(&outs, 0)
 }
 
 /// RoPE-Tabellen (f32, je (B, Token, Kopfdim/2)) für den fusionierten Kernel `rope_i`.
