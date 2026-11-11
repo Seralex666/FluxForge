@@ -34,8 +34,12 @@ In den Einstellungen „Forge-Ordner“ auf z. B. `D:\_AI\Forge WebUI` setzen un
 
 ## Bauen (Windows, NVIDIA)
 
-Voraussetzungen: [Rust](https://rustup.rs), Visual Studio Build Tools (C++),
+Voraussetzungen: [Rust](https://rustup.rs), Visual Studio 2022 Build Tools (C++),
 [CUDA Toolkit 12.x](https://developer.nvidia.com/cuda-downloads).
+
+Wichtig: im **„Developer PowerShell for VS 2022“** bauen (oder vorher
+`vcvars64.bat` von VS 2022 laden), sonst findet `nvcc` den Compiler `cl.exe`
+nicht. Den MSVC-Compiler aus VS 2026 (14.5x) unterstützt CUDA 12.8 nicht.
 
 ```powershell
 git clone https://github.com/Seralex666/FluxForge.git
@@ -45,6 +49,13 @@ $env:CUDA_COMPUTE_CAP = "89"
 cargo build --release --features cuda
 .\target\release\fluxforge.exe
 ```
+
+### 12-GB-Karten (RTX 3060 usw.)
+
+Standard ist „FLUX quantisieren: Q6“. Beim ersten Start mit einem Modell (und
+bei jeder neuen LoRA-Kombination) wird FLUX einmalig mit eingemischten LoRAs
+in ein ~9,8-GB-GGUF umgewandelt und im Cache-Ordner abgelegt; danach lädt es
+direkt. Die Text-Encoder werden während des Samplings entladen.
 
 Ohne `--features cuda` läuft alles auf der CPU (nur zum Testen sinnvoll).
 

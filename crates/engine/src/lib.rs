@@ -11,6 +11,8 @@
 
 pub mod lora;
 pub mod preview;
+pub mod qflux;
+pub mod quantize;
 pub mod sampler;
 pub mod text;
 pub mod weights;
@@ -86,7 +88,7 @@ pub struct Control {
 #[allow(clippy::large_enum_variant)] // existiert genau einmal
 enum FluxModel {
     Full(flux::model::Flux),
-    Quantized(flux::quantized_model::Flux),
+    Quantized(qflux::Flux),
 }
 
 impl FluxModel {
@@ -215,9 +217,10 @@ impl Engine {
         let unet_loras: Vec<&LoraSpec> =
             job.loras.iter().filter(|l| l.unet_weight != 0.0).collect();
         let key = format!(
-            "{}|{:?}|{}",
+            "{}|{:?}|{:?}|{}",
             flux_path.display(),
             self.dtype,
+            self.perf.flux_quant,
             lora_key(&unet_loras, |l| l.unet_weight)
         );
         if self.flux.as_ref().map(|f| f.key != key).unwrap_or(true) {
@@ -310,6 +313,13 @@ impl Engine {
             .map(|t| t.key != text_key)
             .unwrap_or(true)
         {
+            if self.perf.offload_text_encoders && self.flux.is_some() {
+                // 12-GB-Karten: T5 (~9 GB) und FLUX passen nicht gleichzeitig in den VRAM.
+                self.flux = None;
+                emit(Event::Status(
+                    "FLUX vorübergehend entladen (Platz für Text-Encoder)".into(),
+                ));
+            }
             self.text = None;
             emit(Event::Status("Lade Text-Encoder (T5-XXL + CLIP-L)…".into()));
             let files: Vec<(lora::LoraFile, f32)> = te_loras
@@ -356,7 +366,7 @@ impl Engine {
                 &self.device,
             )
             .with_context(|| format!("GGUF laden: {}", path.display()))?;
-            let model = flux::quantized_model::Flux::new(&cfg, vb)?;
+            let model = qflux::Flux::new(&cfg, vb)?;
             return Ok(LoadedFlux {
                 key,
                 model: FluxModel::Quantized(model),
@@ -404,12 +414,73 @@ impl Engine {
             }
             st.set_patches(patches);
         }
+        if let Some(q) = quantize::ggml_type(self.perf.flux_quant) {
+            let cache_dir = self.cache_dir();
+            let file =
+                quantize::cache_file(&cache_dir, path, &lora_key(loras, |l| l.unet_weight), q);
+            if file.exists() {
+                // Als „zuletzt benutzt“ markieren, damit das Aufräumen sie behält.
+                if let Ok(f) = std::fs::File::options().append(true).open(&file) {
+                    let _ = f.set_modified(std::time::SystemTime::now());
+                }
+            } else {
+                emit(Event::Status(format!(
+                    "Quantisiere FLUX nach {q:?} (einmalig für dieses Modell + LoRA-Set)…"
+                )));
+                let t = Instant::now();
+                let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
+                let res = std::thread::scope(|s| {
+                    let st = &st;
+                    let file = &file;
+                    let h = s.spawn(move || {
+                        let cb = move |d: usize, n: usize| {
+                            let _ = tx.send((d, n));
+                        };
+                        quantize::quantize_to_gguf(st, q, file, &cb)
+                    });
+                    for (d, n) in rx {
+                        emit(Event::Status(format!("Quantisiere FLUX: {d}/{n} Tensoren")));
+                    }
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Quantisierung abgestürzt")))
+                });
+                res?;
+                emit(Event::Status(format!(
+                    "Quantisiert in {:.0} s → {}",
+                    t.elapsed().as_secs_f64(),
+                    file.display()
+                )));
+                quantize::prune_cache(&cache_dir, self.perf.cache_keep);
+            }
+            drop(st);
+            emit(Event::Status("Lade quantisiertes FLUX auf die GPU…".into()));
+            let vb = candle_transformers::quantized_var_builder::VarBuilder::from_gguf(
+                &file,
+                &self.device,
+            )
+            .with_context(|| format!("GGUF laden: {}", file.display()))?;
+            let model = qflux::Flux::new(&cfg, vb)?;
+            return Ok(LoadedFlux {
+                key,
+                model: FluxModel::Quantized(model),
+                in_dtype: DType::F32,
+            });
+        }
         let vb = VarBuilder::from_backend(Box::new(st), self.dtype, self.device.clone());
         let model = flux::model::Flux::new(&cfg, vb).context("FLUX aufbauen")?;
         Ok(LoadedFlux {
             key,
             model: FluxModel::Full(model),
             in_dtype: self.dtype,
+        })
+    }
+
+    fn cache_dir(&self) -> PathBuf {
+        self.perf.cache_dir.clone().unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|p| p.join("cache")))
+                .unwrap_or_else(|| std::env::temp_dir().join("fluxforge-cache"))
         })
     }
 
@@ -688,12 +759,12 @@ mod e2e {
             in_channels: 64,
             vec_in_dim: 768,
             context_in_dim: 4096,
-            hidden_size: 64,
+            hidden_size: 256,
             mlp_ratio: 2.0,
             num_heads: 2,
             depth: 1,
             depth_single_blocks: 1,
-            axes_dim: vec![8, 12, 12],
+            axes_dim: vec![16, 56, 56],
             theta: 10_000,
             qkv_bias: true,
             guidance_embed: true,
@@ -721,11 +792,11 @@ mod e2e {
         let mut lt = HashMap::new();
         lt.insert(
             "lora_unet_double_blocks_0_img_attn_qkv.lora_down.weight".to_string(),
-            Tensor::randn(0f32, 1., (4, 64), &dev)?,
+            Tensor::randn(0f32, 1., (4, 256), &dev)?,
         );
         lt.insert(
             "lora_unet_double_blocks_0_img_attn_qkv.lora_up.weight".to_string(),
-            Tensor::randn(0f32, 1., (192, 4), &dev)?,
+            Tensor::randn(0f32, 1., (768, 4), &dev)?,
         );
         lt.insert(
             "lora_unet_double_blocks_0_img_attn_qkv.alpha".to_string(),
@@ -757,6 +828,20 @@ mod e2e {
             .max_all()?
             .to_scalar::<f32>()?;
         assert!(err < 1e-4, "LoRA-Delta falsch: {err}");
+        // 3b. Gleiches Modell inkl. LoRA quantisieren (12-GB-Modus) und als GGUF laden.
+        let mut qmodels = Vec::new();
+        for (qt, max_rel) in [
+            (candle_core::quantized::GgmlDType::Q8_0, 0.05f32),
+            // Zufallsgewichte verstärken Rundungsfehler; echte Strukturfehler lägen bei ~100 %.
+            (candle_core::quantized::GgmlDType::Q6K, 0.15),
+        ] {
+            let gguf = dir.join(format!("tiny_{qt:?}.gguf"));
+            quantize::quantize_to_gguf(&st, qt, &gguf, &|_, _| {})?;
+            let qvb =
+                candle_transformers::quantized_var_builder::VarBuilder::from_gguf(&gguf, &dev)?;
+            qmodels.push((qflux::Flux::new(&tiny_cfg(), qvb)?, max_rel));
+        }
+
         let vb = VarBuilder::from_backend(Box::new(st), DType::F32, dev.clone());
         let model = flux::model::Flux::new(&tiny_cfg(), vb)?;
 
@@ -769,6 +854,19 @@ mod e2e {
         let vec = Tensor::randn(0f32, 1., (1, 768), &dev)?.repeat((b, 1))?;
         let ids = img_ids(lh, lw, b, &dev)?;
         let g = Tensor::full(3.5f32, b, &dev)?;
+        // Quantisierte Modelle müssen nahe am vollen liegen.
+        for (qmodel, max_rel) in &qmodels {
+            let x = seeded_noise(&[1, 2], lh, lw, 0)?;
+            let t = Tensor::full(0.5f32, b, &dev)?;
+            let a =
+                WithForward::forward(&model, &pack(&x)?, &ids, &txt, &txt_ids, &t, &vec, Some(&g))?;
+            let q =
+                WithForward::forward(qmodel, &pack(&x)?, &ids, &txt, &txt_ids, &t, &vec, Some(&g))?;
+            let rel = ((&a - &q)?.sqr()?.mean_all()?.to_scalar::<f32>()?
+                / a.sqr()?.mean_all()?.to_scalar::<f32>()?)
+            .sqrt();
+            assert!(rel < *max_rel, "Quantisierungsfehler zu groß: {rel}");
+        }
         for kind in SamplerKind::ALL {
             let sig = schedule::sigmas(SchedulerKind::Simple, 3, 1.15);
             let x = seeded_noise(&[1, 2], lh, lw, 0)?;

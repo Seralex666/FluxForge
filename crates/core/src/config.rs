@@ -106,9 +106,46 @@ impl Default for OutputSettings {
     }
 }
 
+/// Wie der FLUX-Transformer im VRAM gehalten wird (bei `.safetensors`-Modellen).
+/// GGUF-Dateien werden immer unverändert geladen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FluxQuant {
+    /// Volle Genauigkeit (bf16) – braucht ~24 GB VRAM.
+    Off,
+    /// 8 Bit, ~12,7 GB – praktisch verlustfrei.
+    Q8,
+    /// 6 Bit, ~9,8 GB – passt auf 12-GB-Karten, kaum sichtbarer Unterschied. Standard.
+    #[default]
+    Q6,
+    /// 5 Bit, ~8,4 GB.
+    Q5,
+    /// 4 Bit, ~6,8 GB – für 8-GB-Karten, leichter Qualitätsverlust.
+    Q4,
+}
+
+impl FluxQuant {
+    pub const ALL: [FluxQuant; 5] = [Self::Off, Self::Q8, Self::Q6, Self::Q5, Self::Q4];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "bf16 (aus, ~24 GB)",
+            Self::Q8 => "Q8_0 (~12,7 GB)",
+            Self::Q6 => "Q6_K (~9,8 GB)",
+            Self::Q5 => "Q5_K (~8,4 GB)",
+            Self::Q4 => "Q4_K (~6,8 GB)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PerformanceSettings {
+    /// Quantisierung des FLUX-Transformers beim Laden (LoRAs werden vorher eingerechnet).
+    pub flux_quant: FluxQuant,
+    /// Ordner für quantisierte Modelle (Cache). Leer = `cache` neben der Konfiguration.
+    pub cache_dir: Option<PathBuf>,
+    /// Wie viele quantisierte Varianten (Modell + LoRA-Set) im Cache bleiben.
+    pub cache_keep: usize,
     /// CUDA-Gerät (0 = erste GPU).
     pub cuda_device: usize,
     pub dtype: WeightDtype,
@@ -124,6 +161,9 @@ pub struct PerformanceSettings {
 impl Default for PerformanceSettings {
     fn default() -> Self {
         Self {
+            flux_quant: FluxQuant::Q6,
+            cache_dir: None,
+            cache_keep: 3,
             cuda_device: 0,
             dtype: WeightDtype::Bf16,
             offload_text_encoders: true,

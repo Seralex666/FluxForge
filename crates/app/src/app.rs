@@ -3,7 +3,9 @@
 use crate::help;
 use crate::worker::{Command, Message, Worker};
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
-use fluxforge_core::config::{AppConfig, ImageFormat, LoraPreviewMode, PreviewMethod, WeightDtype};
+use fluxforge_core::config::{
+    AppConfig, FluxQuant, ImageFormat, LoraPreviewMode, PreviewMethod, WeightDtype,
+};
 use fluxforge_core::lora_lib::{self, LoraEntry};
 use fluxforge_core::params::{limits, GenerationParams, SamplerKind, SchedulerKind, ShiftMode};
 use fluxforge_core::{aspect, filename, imageio, infotext, prompt, schedule};
@@ -1198,6 +1200,37 @@ impl App {
                     apply_engine |= ui.selectable_value(&mut pf.dtype, WeightDtype::F16, "fp16").changed();
                     apply_engine |= ui.selectable_value(&mut pf.dtype, WeightDtype::F32, "fp32").changed();
                 });
+                ui.horizontal(|ui| {
+                    ui.label("FLUX quantisieren:");
+                    for q in FluxQuant::ALL {
+                        apply_engine |= ui.selectable_value(&mut pf.flux_quant, q, q.label()).changed();
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "Wandelt FLUX (inkl. eingemischter LoRAs) beim ersten Laden in ein kompaktes Format um \
+                     und speichert es im Cache. Q6 (~9,8 GB) passt auf 12-GB-Karten bei kaum sichtbarem \
+                     Qualitätsverlust; Q8 (~12,7 GB) ist genauer, braucht aber 16 GB. „Aus“ lädt das Modell \
+                     in bf16 (~24 GB). Jede neue LoRA-Kombination erzeugt einmalig eine neue Cache-Datei (~1–3 min).",
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Cache-Ordner:");
+                    let mut s = pf.cache_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                    if ui.add(egui::TextEdit::singleline(&mut s).hint_text("Standard: cache neben fluxforge.exe")).changed() {
+                        pf.cache_dir = (!s.trim().is_empty()).then(|| std::path::PathBuf::from(s.trim()));
+                        apply_engine = true;
+                    }
+                    if ui.button("…").clicked() {
+                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                            pf.cache_dir = Some(d);
+                            apply_engine = true;
+                        }
+                    }
+                });
+                apply_engine |= ui
+                    .add(egui::DragValue::new(&mut pf.cache_keep).range(1..=20).prefix("Cache-Dateien behalten: "))
+                    .on_hover_text("Ältere quantisierte Modelle werden automatisch gelöscht (je ~10 GB).")
+                    .changed();
                 apply_engine |= ui.add(egui::DragValue::new(&mut pf.cuda_device).range(0..=7).prefix("CUDA-Gerät ")).changed();
                 apply_engine |= ui
                     .checkbox(&mut pf.offload_text_encoders, "Text-Encoder nach dem Encodieren entladen (spart ~9 GB VRAM)")

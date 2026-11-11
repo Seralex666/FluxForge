@@ -60,6 +60,11 @@ impl PatchedSafetensors {
             .collect()
     }
 
+    /// Tensor als f32 auf der CPU – mit scale_weight und LoRA-Patches (für die Quantisierung).
+    pub fn load_f32_cpu(&self, name: &str) -> Result<Tensor> {
+        self.load(name, DType::F32, &Device::Cpu)
+    }
+
     /// dtype eines Tensors (zur Anzeige, z. B. „F8E4M3“).
     pub fn dtype_of(&self, name: &str) -> Option<String> {
         self.st
@@ -74,7 +79,15 @@ impl PatchedSafetensors {
 
     fn load(&self, name: &str, dtype: DType, dev: &Device) -> Result<Tensor> {
         let full = format!("{}{name}", self.prefix);
-        let t = self.st.load(&full, &Device::Cpu)?;
+        let mut t = self.st.load(&full, &Device::Cpu)?;
+        // „scaled fp8“ (ComfyUI): echtes Gewicht = fp8-Wert · scale_weight.
+        if let Some(stem) = full.strip_suffix(".weight") {
+            if let Ok(scale) = self.st.load(&format!("{stem}.scale_weight"), &Device::Cpu) {
+                t = t
+                    .to_dtype(DType::F32)?
+                    .broadcast_mul(&scale.to_dtype(DType::F32)?)?;
+            }
+        }
         let t = match self.patches.get(name) {
             Some(ps) if !ps.is_empty() => {
                 let mut w = t.to_dtype(DType::F32)?;
