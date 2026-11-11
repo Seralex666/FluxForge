@@ -1,0 +1,310 @@
+//! App-Konfiguration (Pfade, Speichern, Vorschau, Hardware) als TOML-Datei.
+
+use crate::params::GenerationParams;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ImageFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl ImageFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PreviewMethod {
+    /// Lineare Latent→RGB-Projektion (16×3-Matrix). Praktisch kostenlos.
+    #[default]
+    Approx,
+    /// Volle VAE-Dekodierung. Exakt, kostet aber pro Vorschau ~0,1–0,5 s.
+    FullVae,
+    /// Keine Zwischenvorschau.
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WeightDtype {
+    /// bfloat16 – Standard für FLUX, stabil.
+    #[default]
+    Bf16,
+    /// float16 – minimal schneller auf älteren GPUs, Gefahr von Überläufen.
+    F16,
+    /// float32 – nur für CPU/Debug.
+    F32,
+}
+
+/// Wie eine LoRA-Vorschau gespeichert wird.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LoraPreviewMode {
+    /// `<lora>.png` neben der LoRA (Forge-kompatibel) – überschreibt vorhandene.
+    #[default]
+    Replace,
+    /// Nur speichern, wenn noch keine Vorschau existiert.
+    KeepExisting,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelPaths {
+    /// FLUX.1-dev Transformer: `.safetensors` (bf16/fp16/fp8) oder `.gguf`.
+    pub flux: Option<PathBuf>,
+    /// T5-XXL-Encoder (`t5xxl_fp16.safetensors` / `t5xxl_fp8_e4m3fn.safetensors`).
+    pub t5: Option<PathBuf>,
+    /// CLIP-L-Encoder (`clip_l.safetensors`).
+    pub clip_l: Option<PathBuf>,
+    /// VAE (`ae.safetensors`).
+    pub vae: Option<PathBuf>,
+    /// Ordner mit LoRAs (rekursiv durchsucht).
+    pub lora_dirs: Vec<PathBuf>,
+}
+
+impl Default for ModelPaths {
+    fn default() -> Self {
+        Self { flux: None, t5: None, clip_l: None, vae: None, lora_dirs: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputSettings {
+    pub out_dir: PathBuf,
+    /// Unterordner-Muster, z. B. `[date]`. Leer = kein Unterordner.
+    pub dir_pattern: String,
+    /// Dateinamen-Muster, z. B. `[seed]`. Wird mit `NNNNN-` versehen.
+    pub file_pattern: String,
+    pub format: ImageFormat,
+    /// JPEG/WebP-Qualität 1–100.
+    pub quality: u8,
+    /// Jedes Bild automatisch speichern.
+    pub auto_save: bool,
+    /// Zusätzlich `.txt` mit Infotext neben das Bild schreiben.
+    pub save_txt: bool,
+    /// Zusätzlich `.json` mit allen Parametern schreiben.
+    pub save_json: bool,
+    pub lora_preview_mode: LoraPreviewMode,
+}
+
+impl Default for OutputSettings {
+    fn default() -> Self {
+        Self {
+            out_dir: PathBuf::from("outputs"),
+            dir_pattern: "[date]".into(),
+            file_pattern: "[seed]".into(),
+            format: ImageFormat::Png,
+            quality: 92,
+            auto_save: true,
+            save_txt: false,
+            save_json: false,
+            lora_preview_mode: LoraPreviewMode::Replace,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceSettings {
+    /// CUDA-Gerät (0 = erste GPU).
+    pub cuda_device: usize,
+    pub dtype: WeightDtype,
+    /// Text-Encoder nach dem Encodieren aus dem VRAM entfernen (spart ~5–10 GB).
+    pub offload_text_encoders: bool,
+    /// VAE immer auf der CPU halten (spart ~0,3 GB, dekodiert langsamer).
+    pub vae_on_cpu: bool,
+    pub preview: PreviewMethod,
+    /// Vorschau alle N Schritte (1 = jeder Schritt).
+    pub preview_every: u32,
+}
+
+impl Default for PerformanceSettings {
+    fn default() -> Self {
+        Self {
+            cuda_device: 0,
+            dtype: WeightDtype::Bf16,
+            offload_text_encoders: true,
+            vae_on_cpu: false,
+            preview: PreviewMethod::Approx,
+            preview_every: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AppConfig {
+    pub models: ModelPaths,
+    pub output: OutputSettings,
+    pub performance: PerformanceSettings,
+    /// Zuletzt benutzte Parameter (werden beim Start wiederhergestellt).
+    pub last_params: GenerationParams,
+}
+
+impl AppConfig {
+    /// Standard-Speicherort: neben der EXE (`fluxforge.toml`), sonst Benutzer-Config-Ordner.
+    pub fn default_path() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let p = dir.join("fluxforge.toml");
+                if p.exists() || is_writable(dir) {
+                    return p;
+                }
+            }
+        }
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("FluxForge")
+            .join("fluxforge.toml")
+    }
+
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let s = std::fs::read_to_string(path)?;
+        Ok(toml::from_str(&s)?)
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(path, toml::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    /// Pfade aus einer bestehenden Forge-Installation übernehmen
+    /// (z. B. `D:\_AI\Forge WebUI`). Sucht in `<root>` und `<root>/webui`.
+    pub fn import_forge(&mut self, forge_root: &Path) -> Vec<String> {
+        let mut log = Vec::new();
+        let candidates = [forge_root.to_path_buf(), forge_root.join("webui")];
+        let Some(base) = candidates.iter().find(|p| p.join("models").is_dir()) else {
+            log.push(format!("Kein models-Ordner unter {} gefunden", forge_root.display()));
+            return log;
+        };
+        let models = base.join("models");
+
+        let find = |dir: &str, pred: &dyn Fn(&str) -> bool| -> Option<PathBuf> {
+            let d = models.join(dir);
+            let mut hits: Vec<PathBuf> = walk(&d, 3)
+                .into_iter()
+                .filter(|p| p.file_name().map(|n| pred(&n.to_string_lossy().to_lowercase())).unwrap_or(false))
+                .collect();
+            hits.sort();
+            hits.into_iter().next()
+        };
+
+        if self.models.flux.is_none() {
+            self.models.flux = find("Stable-diffusion", &|n| n.contains("flux") && n.contains("dev") && is_model(n))
+                .or_else(|| find("unet", &|n| n.contains("flux") && is_model(n)))
+                .or_else(|| find("diffusion_models", &|n| n.contains("flux") && is_model(n)));
+        }
+        if self.models.t5.is_none() {
+            self.models.t5 = find("text_encoder", &|n| n.contains("t5") && is_model(n))
+                .or_else(|| find("clip", &|n| n.contains("t5") && is_model(n)));
+        }
+        if self.models.clip_l.is_none() {
+            self.models.clip_l = find("text_encoder", &|n| n.contains("clip_l") && is_model(n))
+                .or_else(|| find("clip", &|n| n.contains("clip_l") && is_model(n)));
+        }
+        if self.models.vae.is_none() {
+            self.models.vae = find("VAE", &|n| (n.starts_with("ae") || n.contains("flux")) && is_model(n));
+        }
+        let lora = models.join("Lora");
+        if lora.is_dir() && !self.models.lora_dirs.contains(&lora) {
+            self.models.lora_dirs.push(lora);
+        }
+        let out = base.join("outputs").join("txt2img-images");
+        if out.is_dir() {
+            log.push(format!("Forge-Ausgabeordner gefunden: {}", out.display()));
+        }
+        for (name, p) in [
+            ("FLUX", &self.models.flux),
+            ("T5", &self.models.t5),
+            ("CLIP-L", &self.models.clip_l),
+            ("VAE", &self.models.vae),
+        ] {
+            log.push(match p {
+                Some(p) => format!("{name}: {}", p.display()),
+                None => format!("{name}: nicht gefunden – bitte manuell wählen"),
+            });
+        }
+        log
+    }
+}
+
+fn is_model(name: &str) -> bool {
+    name.ends_with(".safetensors") || name.ends_with(".gguf") || name.ends_with(".sft")
+}
+
+fn is_writable(dir: &Path) -> bool {
+    let probe = dir.join(".fluxforge_write_test");
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+/// Dateien rekursiv auflisten (begrenzte Tiefe).
+pub fn walk(dir: &Path, depth: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if depth > 0 {
+                out.extend(walk(&p, depth - 1));
+            }
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_roundtrip() {
+        let mut c = AppConfig::default();
+        c.models.flux = Some("D:/_AI/Forge WebUI/webui/models/Stable-diffusion/flux1-dev.safetensors".into());
+        c.last_params.prompt = "test".into();
+        let s = toml::to_string_pretty(&c).unwrap();
+        let back: AppConfig = toml::from_str(&s).unwrap();
+        assert_eq!(c, back);
+    }
+
+    #[test]
+    fn forge_import_finds_files() {
+        let tmp = std::env::temp_dir().join(format!("ff_forge_{}", std::process::id()));
+        let m = tmp.join("webui").join("models");
+        for (d, f) in [
+            ("Stable-diffusion", "flux1-dev-fp8.safetensors"),
+            ("text_encoder", "t5xxl_fp16.safetensors"),
+            ("text_encoder", "clip_l.safetensors"),
+            ("VAE", "ae.safetensors"),
+            ("Lora", "x.safetensors"),
+        ] {
+            std::fs::create_dir_all(m.join(d)).unwrap();
+            std::fs::write(m.join(d).join(f), b"").unwrap();
+        }
+        let mut c = AppConfig::default();
+        c.import_forge(&tmp);
+        assert!(c.models.flux.unwrap().ends_with("flux1-dev-fp8.safetensors"));
+        assert!(c.models.t5.unwrap().ends_with("t5xxl_fp16.safetensors"));
+        assert!(c.models.clip_l.unwrap().ends_with("clip_l.safetensors"));
+        assert!(c.models.vae.unwrap().ends_with("ae.safetensors"));
+        assert_eq!(c.models.lora_dirs.len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

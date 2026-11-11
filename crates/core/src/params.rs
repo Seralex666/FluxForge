@@ -1,0 +1,266 @@
+//! Alle Parameter einer Bildgenerierung.
+//!
+//! Die Standardwerte entsprechen dem Forge-Preset „flux“
+//! (`modules_forge/main_entry.py`, Abschnitt `ui_flux`). Jede Konstante
+//! nennt die Stelle im Forge-Code, aus der sie stammt, damit man das
+//! Verhalten später nachprüfen kann.
+
+use serde::{Deserialize, Serialize};
+
+/// Sampling-Verfahren. Nur die Sampler, die mit Flow-Matching (FLUX)
+/// sinnvolle Ergebnisse liefern; Forge listet mehr, die meisten davon
+/// sind für FLUX aber unbrauchbar oder identisch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SamplerKind {
+    /// Forge-Standard für FLUX. Deterministisch, 1 Modellaufruf pro Schritt.
+    #[default]
+    Euler,
+    /// Euler ancestral in der Rectified-Flow-Variante (`sample_euler_ancestral_RF`).
+    /// Fügt pro Schritt neues Rauschen hinzu → Bild „wandert“ mit der Schrittzahl.
+    EulerA,
+    /// Heun, 2. Ordnung: 2 Modellaufrufe pro Schritt (doppelte Zeit), etwas sauberer bei wenig Schritten.
+    Heun,
+    /// DPM++ 2M: Mehrschrittverfahren 2. Ordnung, 1 Modellaufruf pro Schritt.
+    DpmPp2M,
+}
+
+impl SamplerKind {
+    pub const ALL: [SamplerKind; 4] = [Self::Euler, Self::EulerA, Self::Heun, Self::DpmPp2M];
+
+    /// Name exakt wie in Forge (wichtig für Infotext-Kompatibilität).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Euler => "Euler",
+            Self::EulerA => "Euler a",
+            Self::Heun => "Heun",
+            Self::DpmPp2M => "DPM++ 2M",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.label().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// Modellaufrufe pro Schritt (für Zeitschätzung).
+    pub fn evals_per_step(self) -> usize {
+        match self {
+            Self::Heun => 2,
+            _ => 1,
+        }
+    }
+
+    pub fn is_stochastic(self) -> bool {
+        matches!(self, Self::EulerA)
+    }
+}
+
+/// Scheduler („Schedule type“ in Forge): legt fest, auf welche Rauschstufen
+/// (Sigmas) die Schritte verteilt werden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SchedulerKind {
+    /// Forge-Standard für FLUX. Gleichmäßig über die (geshifteten) Zeitschritte.
+    #[default]
+    Simple,
+    /// In Forge für FLUX linear im Sigma-Raum (ignoriert dadurch faktisch den Shift).
+    Normal,
+    /// Wie Normal, aber ohne letzten Punkt vor 0 (SDXL-Stil).
+    SgmUniform,
+    /// Beta-Verteilung (α=β=0,6): mehr Schritte am Anfang und Ende.
+    Beta,
+    /// Karras (ρ=7): viele kleine Schritte bei niedrigem Rauschen → Details.
+    Karras,
+    /// KL-Optimal (arctan-basiert).
+    KlOptimal,
+}
+
+impl SchedulerKind {
+    pub const ALL: [SchedulerKind; 6] = [
+        Self::Simple,
+        Self::Normal,
+        Self::SgmUniform,
+        Self::Beta,
+        Self::Karras,
+        Self::KlOptimal,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Simple => "Simple",
+            Self::Normal => "Normal",
+            Self::SgmUniform => "SGM Uniform",
+            Self::Beta => "Beta",
+            Self::Karras => "Karras",
+            Self::KlOptimal => "KL Optimal",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.label().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+/// Wie der Zeitschritt-Shift (μ) bestimmt wird.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ShiftMode {
+    /// Wie Forge: μ fest 1,15 (berechnet für seq_len 4096 = 1024²),
+    /// unabhängig von der Bildgröße. Entspricht Shift ≈ 3,16.
+    ForgeFixed,
+    /// Wie die Referenz von Black Forest Labs / diffusers: μ wächst linear
+    /// mit der Pixelzahl (0,5 bei 256 Tokens … 1,15 bei 4096 Tokens).
+    Dynamic,
+    /// Eigener Shift-Wert (exp(μ)). 1,0 = kein Shift.
+    Manual(f64),
+}
+
+impl Default for ShiftMode {
+    fn default() -> Self {
+        ShiftMode::ForgeFixed
+    }
+}
+
+/// Vollständige Beschreibung eines Generierungsauftrags.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GenerationParams {
+    /// Prompt. LoRA-Tags `<lora:name:gewicht>` werden herausgefiltert.
+    pub prompt: String,
+    /// Negativer Prompt – wirkt NUR wenn `cfg_scale > 1` (siehe unten).
+    pub negative_prompt: String,
+    /// Bildbreite in Pixeln. Forge: 64–2048, Schritt 8. FLUX braucht Vielfache von 16.
+    pub width: u32,
+    /// Bildhöhe in Pixeln.
+    pub height: u32,
+    /// Anzahl Sampling-Schritte. Forge: 1–150, Standard 20.
+    pub steps: u32,
+    pub sampler: SamplerKind,
+    pub scheduler: SchedulerKind,
+    /// „Distilled CFG Scale“ – der in FLUX.1-dev eingebrannte Guidance-Wert.
+    /// Forge: 0–30, Schritt 0,1, Standard 3,5.
+    pub distilled_cfg_scale: f32,
+    /// Echte CFG. Forge-Standard für FLUX: 1,0 = aus (halbe Rechenzeit, Negativprompt ignoriert).
+    pub cfg_scale: f32,
+    /// Seed; -1 = zufällig.
+    pub seed: i64,
+    /// Anzahl Durchläufe nacheinander („Batch count“). Forge: 1–100.
+    pub batch_count: u32,
+    /// Bilder pro Durchlauf gleichzeitig („Batch size“). Forge: 1–8.
+    pub batch_size: u32,
+    pub shift: ShiftMode,
+    /// Eta für Euler a (Rauschanteil). Forge: 0–1, Standard 1.
+    pub eta: f32,
+    /// Maximale T5-Tokenlänge (256 oder 512).
+    pub t5_max_tokens: usize,
+}
+
+impl Default for GenerationParams {
+    fn default() -> Self {
+        Self {
+            prompt: String::new(),
+            negative_prompt: String::new(),
+            // Forge flux_t2i_width/height
+            width: 896,
+            height: 1152,
+            steps: 20,
+            sampler: SamplerKind::Euler,
+            scheduler: SchedulerKind::Simple,
+            distilled_cfg_scale: 3.5,
+            cfg_scale: 1.0,
+            seed: -1,
+            batch_count: 1,
+            batch_size: 1,
+            shift: ShiftMode::ForgeFixed,
+            eta: 1.0,
+            t5_max_tokens: 256,
+        }
+    }
+}
+
+pub mod limits {
+    pub const SIZE_MIN: u32 = 256;
+    pub const SIZE_MAX: u32 = 2048;
+    /// FLUX: VAE ×8 und 2×2-Patches ⇒ Vielfache von 16.
+    pub const SIZE_STEP: u32 = 16;
+    pub const STEPS_MIN: u32 = 1;
+    pub const STEPS_MAX: u32 = 150;
+    pub const DCFG_MIN: f32 = 0.0;
+    pub const DCFG_MAX: f32 = 30.0;
+    pub const CFG_MIN: f32 = 1.0;
+    pub const CFG_MAX: f32 = 30.0;
+    pub const BATCH_COUNT_MAX: u32 = 100;
+    pub const BATCH_SIZE_MAX: u32 = 8;
+}
+
+impl GenerationParams {
+    /// Werte in gültige Bereiche bringen (statt Fehler zu werfen – wie Forge-Slider).
+    pub fn sanitized(&self) -> Self {
+        use limits::*;
+        let snap = |v: u32| {
+            let v = v.clamp(SIZE_MIN, SIZE_MAX);
+            (v + SIZE_STEP / 2) / SIZE_STEP * SIZE_STEP
+        };
+        let mut p = self.clone();
+        p.width = snap(p.width);
+        p.height = snap(p.height);
+        p.steps = p.steps.clamp(STEPS_MIN, STEPS_MAX);
+        p.distilled_cfg_scale = p.distilled_cfg_scale.clamp(DCFG_MIN, DCFG_MAX);
+        p.cfg_scale = p.cfg_scale.clamp(CFG_MIN, CFG_MAX);
+        p.batch_count = p.batch_count.clamp(1, BATCH_COUNT_MAX);
+        p.batch_size = p.batch_size.clamp(1, BATCH_SIZE_MAX);
+        p.eta = p.eta.clamp(0.0, 1.0);
+        p.t5_max_tokens = if p.t5_max_tokens > 256 { 512 } else { 256 };
+        p
+    }
+
+    /// Echte CFG aktiv? (Forge überspringt den Negativ-Durchlauf bei cfg == 1.)
+    pub fn uses_true_cfg(&self) -> bool {
+        (self.cfg_scale - 1.0).abs() > 1e-4
+    }
+
+    /// Modellaufrufe für den ganzen Auftrag (für Fortschritt/ETA).
+    pub fn total_model_evals(&self) -> usize {
+        let per_step = self.sampler.evals_per_step() * if self.uses_true_cfg() { 2 } else { 1 };
+        self.steps as usize * per_step * self.batch_count as usize
+    }
+
+    /// Anzahl Bild-Tokens im Transformer (Breite/16 × Höhe/16).
+    pub fn image_seq_len(&self) -> usize {
+        (self.width as usize / 16) * (self.height as usize / 16)
+    }
+
+    pub fn total_images(&self) -> u32 {
+        self.batch_count * self.batch_size
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_forge_flux_preset() {
+        let p = GenerationParams::default();
+        assert_eq!((p.width, p.height, p.steps), (896, 1152, 20));
+        assert_eq!(p.sampler.label(), "Euler");
+        assert_eq!(p.scheduler.label(), "Simple");
+        assert_eq!(p.distilled_cfg_scale, 3.5);
+        assert!(!p.uses_true_cfg());
+    }
+
+    #[test]
+    fn sanitize_snaps_to_16() {
+        let p = GenerationParams { width: 1000, height: 9999, steps: 0, ..Default::default() }.sanitized();
+        assert_eq!(p.width, 1008);
+        assert_eq!(p.height, 2048);
+        assert_eq!(p.steps, 1);
+    }
+
+    #[test]
+    fn labels_roundtrip() {
+        for s in SamplerKind::ALL {
+            assert_eq!(SamplerKind::from_label(s.label()), Some(s));
+        }
+        for s in SchedulerKind::ALL {
+            assert_eq!(SchedulerKind::from_label(s.label()), Some(s));
+        }
+    }
+}
