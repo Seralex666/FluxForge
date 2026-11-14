@@ -12,6 +12,15 @@ pub const SIZE: &str = "FLUX ist auf ~1 Megapixel trainiert; gut von 0,5 bis 2 M
 Kanten müssen durch 16 teilbar sein (wird automatisch gerundet).\n\
 Forge-Standard: 896 × 1152.";
 
+pub const MEGAPIXEL: &str =
+    "Bildgröße als Pixelzahl – in Forge gibt es das nicht (dort nur Breite/Höhe).\n\
+Die Knöpfe darüber wählen die Form (1:1, 16:9 …), diese Auswahl die Pixelmenge;\n\
+Breite und Höhe werden daraus berechnet (Vielfache von 16). Umschalten ändert die Größe sofort.\n\
+0,5 MP – Entwürfe, etwa halb so lange pro Schritt\n\
+1 MP – FLUX-Standard (trainiert auf ~1 MP), z. B. 1024×1024 oder 1360×768\n\
+1,5 MP – mehr Details, etwa 1,7× so lange\n\
+2 MP – sinnvolles Maximum, 2,2–2,5× so lange und mehr VRAM; darüber drohen Doppelungen.";
+
 pub const STEPS: &str = "Anzahl Sampling-Schritte (Modellaufrufe bei Euler).\n\
 20 = Forge-Standard · 15 Entwurf · 25–30 Final · >40 kaum sichtbarer Gewinn.";
 

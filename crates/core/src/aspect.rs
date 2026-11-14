@@ -78,6 +78,26 @@ pub fn size_for(ratio_w: u32, ratio_h: u32, megapixels: f32, portrait: bool) -> 
     (snap16(w), snap16(h))
 }
 
+/// Gleiche Form, andere Pixelzahl: Seitenverhältnis von `width`×`height` behalten und auf
+/// `megapixels` skalieren (Vielfache von 16, innerhalb `min..=max`).
+pub fn rescale(width: u32, height: u32, megapixels: f32, min: u32, max: u32) -> (u32, u32) {
+    let ar = width.max(1) as f64 / height.max(1) as f64;
+    let px = megapixels.max(0.05) as f64 * 1024.0 * 1024.0;
+    let h = (px / ar).sqrt();
+    let clamp = |v: u32| v.clamp(min, max);
+    (clamp(snap16(h * ar)), clamp(snap16(h)))
+}
+
+/// Nächste Megapixel-Stufe aus [`MEGAPIXEL_PRESETS`] zu einer Größe.
+pub fn nearest_megapixels(width: u32, height: u32) -> f32 {
+    let mp = width as f32 * height as f32 / 1_048_576.0;
+    MEGAPIXEL_PRESETS
+        .iter()
+        .map(|(m, _)| *m)
+        .min_by(|a, b| (a - mp).abs().total_cmp(&(b - mp).abs()))
+        .unwrap_or(1.0)
+}
+
 fn snap16(v: f64) -> u32 {
     ((v / 16.0).round() as u32).max(1) * 16
 }
@@ -101,6 +121,20 @@ pub fn describe(width: u32, height: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rescale_keeps_shape() {
+        // 16:9 bei 1 MP → 2 MP: Form bleibt, Pixel verdoppeln sich ungefähr.
+        let (w, h) = size_for(16, 9, 1.0, false);
+        let (w2, h2) = rescale(w, h, 2.0, 256, 2048);
+        assert_eq!((w2 % 16, h2 % 16), (0, 0));
+        assert!(((w2 as f64 / h2 as f64) - 16.0 / 9.0).abs() < 0.03);
+        let mp = w2 as f64 * h2 as f64 / 1_048_576.0;
+        assert!((mp - 2.0).abs() < 0.05, "{mp}");
+        assert_eq!(rescale(1024, 1024, 0.5, 256, 2048), (720, 720));
+        assert_eq!(nearest_megapixels(1024, 1024), 1.0);
+        assert_eq!(nearest_megapixels(1456, 1456), 2.0);
+    }
 
     #[test]
     fn one_megapixel_square() {

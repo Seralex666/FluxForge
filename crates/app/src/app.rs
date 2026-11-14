@@ -100,7 +100,7 @@ impl App {
             log: vec![format!("Konfiguration: {}", cfg_path.display())],
             error: None,
             show_settings: first_start,
-            megapixels: 1.0,
+            megapixels: aspect::nearest_megapixels(cfg.last_params.width, cfg.last_params.height),
             forge_root: r"D:\_AI\Forge WebUI".into(),
             token_cache: (String::new(), None),
             cfg,
@@ -654,13 +654,25 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
+            let mut changed = false;
             egui::ComboBox::from_id_salt("mp")
-                .selected_text(format!("{} MP", self.megapixels))
+                .selected_text(format!("{} MP", self.megapixels).replace('.', ","))
                 .show_ui(ui, |ui| {
                     for (mp, label) in aspect::MEGAPIXEL_PRESETS {
-                        ui.selectable_value(&mut self.megapixels, *mp, *label);
+                        changed |= ui
+                            .selectable_value(&mut self.megapixels, *mp, *label)
+                            .changed();
                     }
-                });
+                })
+                .response
+                .on_hover_text(help::MEGAPIXEL);
+            if changed {
+                // Sofort anwenden: Form behalten, nur die Pixelzahl ändern.
+                let mp = self.megapixels;
+                let p = self.params();
+                (p.width, p.height) =
+                    aspect::rescale(p.width, p.height, mp, limits::SIZE_MIN, limits::SIZE_MAX);
+            }
             if ui
                 .button("⇄")
                 .on_hover_text("Hoch-/Querformat tauschen")
