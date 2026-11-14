@@ -2,8 +2,10 @@
 //!
 //! Ablauf eines Auftrags ([`Engine::run`]):
 //! 1. Prompt encodieren (T5 + CLIP, Ergebnis wird gecacht)
-//! 2. FLUX-Transformer laden – LoRAs werden beim Laden eingerechnet;
-//!    bleibt im Speicher, solange Modell + LoRA-Set gleich bleiben
+//! 2. VAE und FLUX-Transformer laden. Quantisiertes FLUX bleibt im Speicher, LoRAs
+//!    werden zur Laufzeit angewendet (Wechsel ohne Neuladen). Passt FLUX nicht samt
+//!    Aktivierungen unter die VRAM-Grenze (Gesamt − Reserve), bleiben einige Schichten
+//!    im Arbeitsspeicher und werden pro Schritt hochkopiert.
 //! 3. Für jeden Durchlauf (Batch count): Rauschen je Seed → Sampler → VAE → Bilder
 //!
 //! Alle Ereignisse (Status, Schritt mit Vorschau, fertiges Bild) gehen über
@@ -114,7 +116,10 @@ impl FluxModel {
 }
 
 struct LoadedFlux {
+    /// Modell + dtype + Quantisierung (+ eingerechnete LoRAs, falls nicht zur Laufzeit)
     key: String,
+    /// Aktives LoRA-Set (eingerechnet oder als Laufzeit-Adapter)
+    lora_key: String,
     model: FluxModel,
     /// dtype, in dem das Modell Eingaben erwartet.
     in_dtype: DType,
@@ -139,6 +144,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(paths: ModelPaths, perf: PerformanceSettings) -> Result<Self> {
         let device = pick_device(perf.cuda_device);
+        gpu::install_cap(&device, reserve_bytes(&perf));
         let dtype = if device.is_cpu() {
             DType::F32
         } else {
@@ -168,8 +174,20 @@ impl Engine {
     /// Pfade/Einstellungen ändern; geladene Modelle werden bei Bedarf neu geladen.
     pub fn reconfigure(&mut self, paths: ModelPaths, perf: PerformanceSettings) {
         if perf.cuda_device != self.perf.cuda_device || perf.dtype != self.perf.dtype {
+            self.unload();
             *self = Self::new(paths, perf).expect("Engine::new ist unfehlbar");
             return;
+        }
+        if perf.vram_reserve_mb != self.perf.vram_reserve_mb {
+            // Neue Obergrenze gilt für einen frischen Speicherpool → GPU-Modelle neu laden.
+            self.flux = None;
+            self.vae = None;
+            if !self.perf.text_encoder_cpu {
+                self.text = None;
+                self.cond_cache.clear();
+            }
+            gpu::release(&self.device);
+            gpu::install_cap(&self.device, reserve_bytes(&perf));
         }
         if paths.t5 != self.paths.t5 || paths.clip_l != self.paths.clip_l {
             self.text = None;
@@ -219,35 +237,16 @@ impl Engine {
             )));
         }
 
-        // ---- 2. FLUX laden ----
+        // ---- 2. VAE + FLUX laden (VAE zuerst: klein, und FLUX plant dann mit ihr) ----
+        self.ensure_vae(emit)?;
         let unet_loras: Vec<&LoraSpec> =
             job.loras.iter().filter(|l| l.unet_weight != 0.0).collect();
-        let key = format!(
-            "{}|{:?}|{:?}|{}",
-            flux_path.display(),
-            self.dtype,
-            self.perf.flux_quant,
-            lora_key(&unet_loras, |l| l.unet_weight)
-        );
-        if self.flux.as_ref().map(|f| f.key != key).unwrap_or(true) {
-            self.flux = None; // erst freigeben, dann neu laden
-            gpu::release(&self.device);
-            emit(Event::Status(format!(
-                "Lade FLUX: {}",
-                file_name(&flux_path)
-            )));
-            let t = Instant::now();
-            self.flux = Some(self.load_flux(&flux_path, &unet_loras, key, emit)?);
-            emit(Event::Status(format!(
-                "FLUX geladen in {:.1} s{}",
-                t.elapsed().as_secs_f64(),
-                self.vram_note()
-            )));
-        }
-        self.ensure_vae(emit)?;
+        self.ensure_flux(&flux_path, &unet_loras, &p, emit)?;
         // Reste früherer Aufträge (VAE, Vorschau) aus dem Speicherpool zurückgeben –
         // auf 12-GB-Karten entscheidet das zwischen ~5 s und ~80 s pro Schritt.
         gpu::release(&self.device);
+        // Platz für die Aktivierungen dieser Bildgröße schaffen (VRAM-Reserve bleibt frei).
+        self.fit_vram(&p, 0, emit)?;
 
         // ---- 3. Sampling ----
         let base_seed = seed::resolve(p.seed);
@@ -271,16 +270,37 @@ impl Engine {
             ctl.skip.store(false, Ordering::Relaxed);
             let first = run * p.batch_size as usize;
             let batch_seeds = &seeds[first..first + p.batch_size as usize];
-            let (images, stopped) = self.sample_batch(
-                &p,
-                &pos,
-                neg.as_ref(),
-                &sigmas,
-                batch_seeds,
-                first,
-                ctl,
-                emit,
-            )?;
+            let mut retries = 0;
+            let (images, stopped) = loop {
+                match self.sample_batch(
+                    &p,
+                    &pos,
+                    neg.as_ref(),
+                    &sigmas,
+                    batch_seeds,
+                    first,
+                    ctl,
+                    emit,
+                ) {
+                    Ok(r) => break r,
+                    // Schätzung zu knapp: weitere Schichten auslagern und denselben Durchlauf
+                    // wiederholen (gleiche Seeds → gleiches Bild). Die Reserve bleibt unangetastet.
+                    Err(e) if retries < 3 && gpu::is_oom(&format!("{e:?}")) => {
+                        retries += 1;
+                        let more = OOM_STEP << (retries - 1);
+                        if !self.offload_more(more)? {
+                            return Err(e);
+                        }
+                        emit(Event::Status(format!(
+                            "VRAM-Grenze erreicht – {} MB mehr von FLUX in den Arbeitsspeicher, \
+                             Durchlauf wird wiederholt{}",
+                            more >> 20,
+                            self.vram_note()
+                        )));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             for (i, image) in images.into_iter().enumerate() {
                 emit(Event::Image {
                     index: first + i,
@@ -382,114 +402,348 @@ impl Engine {
         Ok(c)
     }
 
-    fn load_flux(
-        &self,
+    /// FLUX passend zu Modell, Quantisierung und LoRA-Set bereitstellen.
+    ///
+    /// Quantisiertes FLUX (GGUF oder Cache) wird ohne LoRAs geladen; LoRAs kommen als
+    /// Laufzeit-Adapter dazu – ein anderes LoRA-Set oder Gewicht kostet so Sekunden statt
+    /// Neuquantisieren. Nur LoRAs mit Voll-Differenzen (selten) und das unquantisierte
+    /// Modell rechnen sie wie bisher ins Gewicht ein.
+    fn ensure_flux(
+        &mut self,
         path: &Path,
         loras: &[&LoraSpec],
-        key: String,
+        p: &GenerationParams,
         emit: &mut dyn FnMut(Event),
-    ) -> Result<LoadedFlux> {
-        let cfg = flux::model::Config::dev();
-        let is_gguf = path
-            .extension()
-            .map(|e| e.eq_ignore_ascii_case("gguf"))
-            .unwrap_or(false);
-        if is_gguf {
-            if !loras.is_empty() {
+    ) -> Result<()> {
+        let lkey = lora_key(loras, |l| l.unet_weight);
+        let base_key = format!(
+            "{}|{:?}|{:?}",
+            path.display(),
+            self.dtype,
+            self.perf.flux_quant
+        );
+        let merged_key = format!("{base_key}|merged:{lkey}");
+        if let Some(f) = &self.flux {
+            if f.lora_key == lkey && (f.key == base_key || f.key == merged_key) {
+                return Ok(());
+            }
+        }
+        let gguf_in = is_gguf(path);
+        let quant = quantize::ggml_type(self.perf.flux_quant);
+        let runtime = gguf_in || quant.is_some();
+
+        let mut patches = HashMap::new();
+        if !loras.is_empty() {
+            let names: Vec<String> = if gguf_in {
+                qflux::gguf_tensor_infos(path)
+                    .with_context(|| format!("GGUF lesen: {}", path.display()))?
+                    .into_iter()
+                    .map(|(n, _, _)| n)
+                    .collect()
+            } else {
+                weights::PatchedSafetensors::open(path, FLUX_PROBE)?.names()
+            };
+            patches = lora_patches(&names, loras, emit)?;
+        }
+        let to_merge = lora::needs_merge(&patches);
+        if runtime && !to_merge.is_empty() {
+            if gguf_in {
+                emit(Event::Status(format!(
+                    "⚠ {} LoRA-Teile (Voll-Differenzen/Bias) gehen bei GGUF-Modellen nicht – übersprungen",
+                    to_merge.len()
+                )));
+                lora::without_targets(&mut patches, &to_merge);
+            } else {
                 emit(Event::Status(
-                    "Hinweis: LoRAs werden bei GGUF-Modellen noch nicht angewendet".into(),
+                    "LoRA enthält Voll-Differenzen – wird ins Modell eingerechnet (einmalig quantisieren)"
+                        .into(),
                 ));
             }
-            let vb = candle_transformers::quantized_var_builder::VarBuilder::from_gguf(
-                path,
-                &self.device,
-            )
-            .with_context(|| format!("GGUF laden: {}", path.display()))?;
-            let model = qflux::Flux::new(&cfg, self.quant_dtype(), vb)?;
-            return Ok(LoadedFlux {
-                key,
-                model: FluxModel::Quantized(model),
-                in_dtype: DType::F32,
-            });
         }
-        let mut st =
-            weights::PatchedSafetensors::open(path, "double_blocks.0.img_attn.qkv.weight")?;
-        if let Some(dt) = st.dtype_of("double_blocks.0.img_attn.qkv.weight") {
-            log::info!(
-                "FLUX-Gewichte gespeichert als {dt}, gerechnet in {:?}",
-                self.dtype
+        let merged = !patches.is_empty() && (!runtime || (!to_merge.is_empty() && !gguf_in));
+        let key = if merged { merged_key } else { base_key };
+
+        if self.flux.as_ref().map(|f| f.key != key).unwrap_or(true) {
+            self.flux = None; // erst freigeben, dann neu laden
+            gpu::release(&self.device);
+            emit(Event::Status(format!("Lade FLUX: {}", file_name(path))));
+            let t = Instant::now();
+            let cfg = flux::model::Config::dev();
+            let (model, in_dtype) = match quant {
+                _ if gguf_in => {
+                    let extra = adapter_estimate(&patches, self.quant_dtype());
+                    let m = self.load_quantized(path, activation_bytes(p) + extra, emit)?;
+                    (FluxModel::Quantized(m), DType::F32)
+                }
+                Some(q) => {
+                    let file =
+                        self.quantized_file(path, merged.then_some((&patches, &lkey)), q, emit)?;
+                    let extra = if merged {
+                        0
+                    } else {
+                        adapter_estimate(&patches, self.quant_dtype())
+                    };
+                    emit(Event::Status("Lade quantisiertes FLUX auf die GPU…".into()));
+                    let m = self.load_quantized(&file, activation_bytes(p) + extra, emit)?;
+                    (FluxModel::Quantized(m), DType::F32)
+                }
+                None => {
+                    let mut st = weights::PatchedSafetensors::open(path, FLUX_PROBE)?;
+                    if let Some(dt) = st.dtype_of(FLUX_PROBE) {
+                        log::info!(
+                            "FLUX-Gewichte gespeichert als {dt}, gerechnet in {:?}",
+                            self.dtype
+                        );
+                    }
+                    st.set_patches(patches.clone());
+                    let vb =
+                        VarBuilder::from_backend(Box::new(st), self.dtype, self.device.clone());
+                    let m = flux::model::Flux::new(&cfg, vb).context("FLUX aufbauen")?;
+                    (FluxModel::Full(m), self.dtype)
+                }
+            };
+            self.flux = Some(LoadedFlux {
+                key,
+                // Laufzeit-LoRAs setzt erst set_runtime_loras (unten).
+                lora_key: if merged || !runtime {
+                    lkey.clone()
+                } else {
+                    String::new()
+                },
+                model,
+                in_dtype,
+            });
+            emit(Event::Status(format!(
+                "FLUX geladen in {:.1} s{}{}",
+                t.elapsed().as_secs_f64(),
+                self.flux_note(),
+                self.vram_note()
+            )));
+        }
+        if !merged {
+            self.set_runtime_loras(&patches, &lkey, p, emit)?;
+        }
+        Ok(())
+    }
+
+    /// Laufzeit-LoRAs am geladenen (quantisierten) FLUX austauschen.
+    fn set_runtime_loras(
+        &mut self,
+        patches: &HashMap<String, Vec<lora::Patch>>,
+        lkey: &str,
+        p: &GenerationParams,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<()> {
+        let dev = self.device.clone();
+        let Some(LoadedFlux {
+            model: FluxModel::Quantized(m),
+            lora_key,
+            ..
+        }) = self.flux.as_mut()
+        else {
+            return Ok(());
+        };
+        if lora_key.as_str() == lkey {
+            return Ok(());
+        }
+        m.set_loras(HashMap::new());
+        *lora_key = String::new();
+        gpu::release(&dev);
+        if patches.is_empty() {
+            *lora_key = lkey.to_string();
+            return Ok(());
+        }
+        let t = Instant::now();
+        let dt = m.dtype();
+        let (adapters, skipped) = lora::build_adapters(patches, &m.linear_dims(), dt)?;
+        if !skipped.is_empty() {
+            log::warn!("LoRA-Ziele übersprungen: {skipped:?}");
+            emit(Event::Status(format!(
+                "⚠ {} LoRA-Schichten passen nicht zum Modell – übersprungen",
+                skipped.len()
+            )));
+        }
+        let bytes: usize = adapters
+            .values()
+            .map(|(d, u)| (d.elem_count() + u.elem_count()) * dt.size_in_bytes())
+            .sum();
+        // Erst Platz schaffen (ggf. Schichten auslagern), dann die Adapter hochladen.
+        self.fit_vram(p, bytes, emit)?;
+        let Some(LoadedFlux {
+            model: FluxModel::Quantized(m),
+            lora_key,
+            ..
+        }) = self.flux.as_mut()
+        else {
+            return Ok(());
+        };
+        let mut on_dev = HashMap::with_capacity(adapters.len());
+        for (name, (down_t, up_t)) in adapters {
+            on_dev.insert(
+                name,
+                qflux::LoraAdapter {
+                    down_t: down_t.to_device(&dev)?,
+                    up_t: up_t.to_device(&dev)?,
+                },
             );
         }
-        if !loras.is_empty() {
-            let mapper = lora::KeyMapper::for_flux(st.names());
-            let mut patches = HashMap::new();
-            for l in loras {
-                emit(Event::Status(format!(
-                    "LoRA einrechnen: {} ({})",
-                    l.name, l.unet_weight
-                )));
-                let lf = lora::LoraFile::load(&l.path)
-                    .with_context(|| format!("LoRA {}", l.path.display()))?;
-                let mut used = HashSet::new();
-                let r = lora::build_patches(&lf, &mapper, l.unet_weight, &mut patches, &mut used);
-                // CLIP-Schlüssel nicht als „fehlend“ melden.
-                let missing: Vec<String> = lora::unmatched(&lf, &used)
-                    .into_iter()
-                    .filter(|k| !k.starts_with("lora_te"))
-                    .collect();
-                if r.matched == 0 {
-                    emit(Event::Status(format!(
-                        "⚠ LoRA {} passt nicht zu FLUX (0 Gewichte erkannt)",
-                        l.name
-                    )));
-                } else if !missing.is_empty() {
-                    log::warn!(
-                        "LoRA {}: {} Schlüssel nicht zugeordnet, z. B. {:?}",
-                        l.name,
-                        missing.len(),
-                        &missing[..missing.len().min(5)]
-                    );
-                }
+        let n = m.set_loras(on_dev);
+        *lora_key = lkey.to_string();
+        emit(Event::Status(format!(
+            "LoRA aktiv in {:.1} s: {n} Schichten, {} MB VRAM (zur Laufzeit, kein Neuquantisieren)",
+            t.elapsed().as_secs_f64(),
+            bytes >> 20
+        )));
+        Ok(())
+    }
+
+    /// GGUF zum Laden: aus dem Cache oder einmalig quantisieren. `merge`: LoRAs einrechnen.
+    fn quantized_file(
+        &self,
+        path: &Path,
+        merge: Option<(&HashMap<String, Vec<lora::Patch>>, &String)>,
+        q: candle_core::quantized::GgmlDType,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<PathBuf> {
+        let cache_dir = self.cache_dir();
+        let lkey = merge.map(|(_, k)| k.as_str()).unwrap_or("");
+        let file = quantize::cache_file(&cache_dir, path, lkey, q);
+        if file.exists() {
+            // Als „zuletzt benutzt“ markieren, damit das Aufräumen sie behält.
+            if let Ok(f) = std::fs::File::options().append(true).open(&file) {
+                let _ = f.set_modified(std::time::SystemTime::now());
             }
-            st.set_patches(patches);
+            return Ok(file);
         }
-        if let Some(q) = quantize::ggml_type(self.perf.flux_quant) {
-            let cache_dir = self.cache_dir();
-            let file =
-                quantize::cache_file(&cache_dir, path, &lora_key(loras, |l| l.unet_weight), q);
-            if file.exists() {
-                // Als „zuletzt benutzt“ markieren, damit das Aufräumen sie behält.
-                if let Ok(f) = std::fs::File::options().append(true).open(&file) {
-                    let _ = f.set_modified(std::time::SystemTime::now());
-                }
-            } else {
-                emit(Event::Status(format!(
-                    "Quantisiere FLUX nach {q:?} (einmalig für dieses Modell + LoRA-Set)…"
-                )));
-                quantize_with_progress(&st, quantize::FLUX_PREFIXES, q, &file, "FLUX", emit)?;
-                quantize::prune_cache(&cache_dir, self.perf.cache_keep);
-            }
-            drop(st);
-            emit(Event::Status("Lade quantisiertes FLUX auf die GPU…".into()));
-            let vb = candle_transformers::quantized_var_builder::VarBuilder::from_gguf(
-                &file,
-                &self.device,
-            )
+        let mut st = weights::PatchedSafetensors::open(path, FLUX_PROBE)?;
+        if let Some((patches, _)) = merge {
+            st.set_patches(patches.clone());
+        }
+        emit(Event::Status(format!(
+            "Quantisiere FLUX nach {q:?} (einmalig für dieses Modell)…"
+        )));
+        quantize_with_progress(&st, quantize::FLUX_PREFIXES, q, &file, "FLUX", emit)?;
+        quantize::prune_cache(&cache_dir, self.perf.cache_keep);
+        Ok(file)
+    }
+
+    /// Quantisiertes FLUX laden. So viele Schichten bleiben im Arbeitsspeicher, dass danach
+    /// noch `need` Bytes unter der VRAM-Grenze frei sind.
+    fn load_quantized(
+        &self,
+        file: &Path,
+        need: usize,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<qflux::Flux> {
+        let infos = qflux::gguf_tensor_infos(file)
+            .with_context(|| format!("GGUF lesen: {}", file.display()))?;
+        let total: usize = infos.iter().map(|(_, _, b)| *b).sum();
+        let want = gpu::available(&self.device)
+            .map(|avail| (total + need).saturating_sub(avail))
+            .unwrap_or(0);
+        let set = qflux::offload_set(qflux::linear_weight_sizes(&infos), want);
+        if want > 0 {
+            emit(Event::Status(format!(
+                "VRAM-Reserve: {:.1} GB von FLUX bleiben im Arbeitsspeicher",
+                gb(want)
+            )));
+        }
+        let on_cpu = |n: &str| {
+            n.strip_suffix(".weight")
+                .map(|s| set.contains(s))
+                .unwrap_or(false)
+        };
+        let vb = qflux::Weights::from_gguf(file, &self.device, &on_cpu)
             .with_context(|| format!("GGUF laden: {}", file.display()))?;
-            let model = qflux::Flux::new(&cfg, self.quant_dtype(), vb)?;
-            return Ok(LoadedFlux {
-                key,
-                model: FluxModel::Quantized(model),
-                in_dtype: DType::F32,
-            });
+        Ok(qflux::Flux::new(
+            &flux::model::Config::dev(),
+            self.quant_dtype(),
+            vb,
+        )?)
+    }
+
+    /// Schichten zwischen GPU und Arbeitsspeicher verschieben, sodass für diesen Auftrag
+    /// (plus `extra` Bytes) Platz unter der VRAM-Grenze ist – oder bei viel freiem Platz
+    /// ausgelagerte Schichten zurückholen.
+    fn fit_vram(
+        &mut self,
+        p: &GenerationParams,
+        extra: usize,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<()> {
+        let dev = self.device.clone();
+        let Some(avail) = gpu::available(&dev) else {
+            return Ok(());
+        };
+        let Some(LoadedFlux {
+            model: FluxModel::Quantized(m),
+            ..
+        }) = self.flux.as_mut()
+        else {
+            return Ok(());
+        };
+        let need = activation_bytes(p) + extra;
+        let cur = m.offloaded_bytes();
+        let want = if avail < need {
+            cur + (need - avail)
+        } else if cur > 0 && avail > need + REBALANCE_SLACK {
+            cur.saturating_sub(avail - need - REBALANCE_SLACK / 2)
+        } else {
+            return Ok(());
+        };
+        let t = Instant::now();
+        m.rebalance(want)?;
+        gpu::release(&dev);
+        emit(Event::Status(format!(
+            "FLUX neu verteilt in {:.1} s{}{}",
+            t.elapsed().as_secs_f64(),
+            self.flux_note(),
+            self.vram_note()
+        )));
+        Ok(())
+    }
+
+    /// Nach einem Speicherfehler: `bytes` mehr von FLUX auslagern. false = nichts zu tun.
+    fn offload_more(&mut self, bytes: usize) -> Result<bool> {
+        let dev = self.device.clone();
+        gpu::release(&dev);
+        let Some(LoadedFlux {
+            model: FluxModel::Quantized(m),
+            ..
+        }) = self.flux.as_mut()
+        else {
+            return Ok(false);
+        };
+        let cur = m.offloaded_bytes();
+        if cur >= m.weight_bytes() {
+            return Ok(false);
         }
-        let vb = VarBuilder::from_backend(Box::new(st), self.dtype, self.device.clone());
-        let model = flux::model::Flux::new(&cfg, vb).context("FLUX aufbauen")?;
-        Ok(LoadedFlux {
-            key,
-            model: FluxModel::Full(model),
-            in_dtype: self.dtype,
-        })
+        m.rebalance(cur + bytes)?;
+        gpu::release(&dev);
+        Ok(true)
+    }
+
+    /// „ · FLUX 9,1 GB GPU + 0,7 GB RAM“ (leer, wenn nichts ausgelagert ist).
+    fn flux_note(&self) -> String {
+        match &self.flux {
+            Some(LoadedFlux {
+                model: FluxModel::Quantized(m),
+                ..
+            }) => {
+                let off = m.offloaded_bytes();
+                if off == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        " · FLUX {:.1} GB GPU + {:.1} GB Arbeitsspeicher",
+                        gb(m.weight_bytes() - off),
+                        gb(off)
+                    )
+                    .replace('.', ",")
+                }
+            }
+            _ => String::new(),
+        }
     }
 
     /// T5 einmalig als Q8_0-GGUF in den Cache schreiben (Unterordner `text`) und den Pfad liefern.
@@ -690,6 +944,94 @@ impl Engine {
 /// Unter so viel freiem VRAM wird nach einem Schritt der Speicherpool getrimmt.
 const LOW_VRAM: usize = 384 << 20;
 
+/// Probe-Tensor zum Erkennen des FLUX-Präfixes in safetensors-Dateien.
+const FLUX_PROBE: &str = "double_blocks.0.img_attn.qkv.weight";
+
+/// Geschätzter Aktivierungsbedarf pro Token und Bild (bf16, Flash-Attention, Zeilenblöcke)
+/// plus fester Anteil (cuBLAS, RoPE-Tabellen, Verschnitt im Pool). Bewusst großzügig;
+/// ist es doch zu knapp, greift der Wiederholversuch mit mehr Auslagerung.
+const ACT_PER_TOKEN: usize = 192 << 10;
+const ACT_BASE: usize = 320 << 20;
+/// Erst ab so viel ungenutztem Platz werden ausgelagerte Schichten zurückgeholt.
+const REBALANCE_SLACK: usize = 512 << 20;
+/// Zusätzliche Auslagerung pro Wiederholversuch nach einem Speicherfehler (verdoppelt sich).
+const OOM_STEP: usize = 512 << 20;
+
+/// VRAM-Bedarf eines Sampling-Schritts über die Gewichte hinaus.
+fn activation_bytes(p: &GenerationParams) -> usize {
+    let tokens = (p.width as usize / 16) * (p.height as usize / 16) + p.t5_max_tokens;
+    p.batch_size as usize * tokens * ACT_PER_TOKEN + ACT_BASE
+}
+
+fn reserve_bytes(perf: &PerformanceSettings) -> usize {
+    perf.vram_reserve_mb as usize * (1 << 20)
+}
+
+fn gb(b: usize) -> f64 {
+    b as f64 / (1u64 << 30) as f64
+}
+
+fn is_gguf(p: &Path) -> bool {
+    p.extension()
+        .map(|e| e.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false)
+}
+
+/// Obergrenze für den VRAM der Laufzeit-Adapter (für die Planung beim Laden).
+fn adapter_estimate(patches: &HashMap<String, Vec<lora::Patch>>, dt: DType) -> usize {
+    patches
+        .values()
+        .flatten()
+        .map(|p| match &p.kind {
+            // Zeilen-Ausschnitte (q/k/v einzeln) werden auf die volle Ausgabe aufgefüllt.
+            lora::PatchKind::LowRank { up, down } => {
+                let pad = if p.rows.is_some() { 7 } else { 1 };
+                (down.elem_count() + up.elem_count() * pad) * dt.size_in_bytes()
+            }
+            lora::PatchKind::Diff(_) => 0,
+        })
+        .sum()
+}
+
+/// LoRA-Dateien laden und den Modell-Tensornamen zuordnen (CLIP-Teile werden ignoriert).
+fn lora_patches(
+    model_names: &[String],
+    loras: &[&LoraSpec],
+    emit: &mut dyn FnMut(Event),
+) -> Result<HashMap<String, Vec<lora::Patch>>> {
+    let mapper = lora::KeyMapper::for_flux(model_names.iter().cloned());
+    let mut patches = HashMap::new();
+    for l in loras {
+        emit(Event::Status(format!(
+            "LoRA laden: {} ({})",
+            l.name, l.unet_weight
+        )));
+        let lf =
+            lora::LoraFile::load(&l.path).with_context(|| format!("LoRA {}", l.path.display()))?;
+        let mut used = HashSet::new();
+        let r = lora::build_patches(&lf, &mapper, l.unet_weight, &mut patches, &mut used);
+        // CLIP-Schlüssel nicht als „fehlend“ melden.
+        let missing: Vec<String> = lora::unmatched(&lf, &used)
+            .into_iter()
+            .filter(|k| !k.starts_with("lora_te"))
+            .collect();
+        if r.matched == 0 {
+            emit(Event::Status(format!(
+                "⚠ LoRA {} passt nicht zu FLUX (0 Gewichte erkannt)",
+                l.name
+            )));
+        } else if !missing.is_empty() {
+            log::warn!(
+                "LoRA {}: {} Schlüssel nicht zugeordnet, z. B. {:?}",
+                l.name,
+                missing.len(),
+                &missing[..missing.len().min(5)]
+            );
+        }
+    }
+    Ok(patches)
+}
+
 /// Quantisiert in einem Hintergrund-Thread und meldet den Fortschritt als Status.
 fn quantize_with_progress(
     st: &weights::PatchedSafetensors,
@@ -724,8 +1066,8 @@ fn quantize_with_progress(
     Ok(())
 }
 
-/// VAE-Dekodierung; gekachelt, wenn der freie VRAM für das ganze Bild nicht reicht
-/// (sonst lagert Windows in den System-RAM aus und alles wird extrem langsam).
+/// VAE-Dekodierung; gekachelt, wenn der Platz unter der VRAM-Grenze für das ganze Bild
+/// nicht reicht. Bei einem Speicherfehler wird mit kleineren Kacheln wiederholt.
 fn vae_decode(
     vae: &flux::autoencoder::AutoEncoder,
     dev: &Device,
@@ -735,7 +1077,7 @@ fn vae_decode(
     let l = latent.to_device(dev)?.to_dtype(dt)?;
     let (_, _, lh, lw) = l.dims4()?;
     let dec = |x: &Tensor| vae.decode(x);
-    let Some((free, _)) = gpu::mem_info(dev) else {
+    let Some(avail) = gpu::available(dev) else {
         return vae.decode(&l);
     };
     // Grobe Schätzung des Spitzenbedarfs: Feature-Maps (128 Kanäle, f32 in GroupNorm)
@@ -743,17 +1085,35 @@ fn vae_decode(
     let px = lh * lw * 64;
     let tokens = lh * lw;
     let need = px * 128 * 4 * 3 + tokens * tokens * dt.size_in_bytes() * 2;
-    let reserve = 512 << 20;
-    if free > need + reserve {
-        return vae.decode(&l);
+    if avail > need + (256 << 20) {
+        match vae.decode(&l) {
+            Ok(t) => return Ok(t),
+            Err(e) if gpu::is_oom(&format!("{e:?}")) => {
+                log::warn!("VAE: Speicher reicht nicht für das ganze Bild – kachle");
+                gpu::release(dev);
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let tile = if free > (1536 << 20) { 80 } else { 48 };
+    let tiles: &[usize] = if avail > (1536 << 20) {
+        &[80, 48, 32]
+    } else {
+        &[48, 32]
+    };
     log::info!(
-        "VAE gekachelt ({tile}er Kacheln): frei {} MB, geschätzt nötig {} MB",
-        free >> 20,
+        "VAE gekachelt: {} MB Platz, geschätzt nötig {} MB",
+        avail >> 20,
         need >> 20
     );
-    preview::decode_tiled(&dec, &l, tile, 16)
+    for (i, &tile) in tiles.iter().enumerate() {
+        match preview::decode_tiled(&dec, &l, tile, 16) {
+            Err(e) if i + 1 < tiles.len() && gpu::is_oom(&format!("{e:?}")) => {
+                gpu::release(dev);
+            }
+            r => return r,
+        }
+    }
+    unreachable!("Kachelliste ist nicht leer")
 }
 
 /// Rauschen (B, 16, lh, lw) – jedes Bild mit eigenem Seed (ChaCha8, Box-Muller-frei).
@@ -968,8 +1328,7 @@ mod e2e {
         ] {
             let gguf = dir.join(format!("tiny_{qt:?}.gguf"));
             quantize::quantize_to_gguf(&st, quantize::FLUX_PREFIXES, qt, &gguf, &|_, _| {})?;
-            let qvb =
-                candle_transformers::quantized_var_builder::VarBuilder::from_gguf(&gguf, &dev)?;
+            let qvb = qflux::Weights::from_gguf(&gguf, &dev, &|_| false)?;
             qmodels.push((qflux::Flux::new(&tiny_cfg(), DType::F32, qvb)?, max_rel));
         }
 
@@ -1029,6 +1388,121 @@ mod e2e {
             let prev = preview::approx_rgb(&out)?;
             assert_eq!(prev[0].dimensions(), (lw as u32, lh as u32));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Laufzeit-LoRA (Adapter an der quantisierten Schicht) muss exakt wie eine ins Gewicht
+    /// eingerechnete LoRA rechnen – inkl. Zeilen-Ausschnitt (fusioniertes qkv), Hälftentausch
+    /// (norm_out) und mehreren LoRAs auf derselben Schicht.
+    #[test]
+    fn runtime_lora_matches_merged() -> anyhow::Result<()> {
+        use lora::{Patch, PatchKind};
+        let dev = Device::Cpu;
+        let dir = std::env::temp_dir().join(format!("ff_rtlora_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let vm = VarMap::new();
+        let _ =
+            flux::model::Flux::new(&tiny_cfg(), VarBuilder::from_varmap(&vm, DType::F32, &dev))?;
+        let mut tensors: HashMap<String, Tensor> = HashMap::new();
+        for (k, v) in vm.data().lock().unwrap().iter() {
+            tensors.insert(k.clone(), v.as_tensor().clone());
+        }
+        let model_path = dir.join("tiny.safetensors");
+        candle_core::safetensors::save(&tensors, &model_path)?;
+
+        let h = tiny_cfg().hidden_size;
+        let lowrank = |out: usize, inp: usize, r: usize, scale: f32, rows, swap| -> Result<Patch> {
+            Ok(Patch {
+                kind: PatchKind::LowRank {
+                    up: Tensor::randn(0f32, 0.05, (out, r), &dev)?,
+                    down: Tensor::randn(0f32, 0.05, (r, inp), &dev)?,
+                },
+                scale,
+                rows,
+                swap_halves: swap,
+            })
+        };
+        let mut patches: HashMap<String, Vec<Patch>> = HashMap::new();
+        // Volle qkv-LoRA + nur-k-LoRA (Zeilen h..2h) auf derselben Schicht.
+        patches.insert(
+            "double_blocks.0.img_attn.qkv.weight".into(),
+            vec![
+                lowrank(3 * h, h, 4, 0.8, None, false)?,
+                lowrank(h, h, 2, 1.3, Some((h, h)), false)?,
+            ],
+        );
+        // MLP-Teil von linear1 (Zeilen ab 3h).
+        let mlp = (h as f64 * tiny_cfg().mlp_ratio) as usize;
+        patches.insert(
+            "single_blocks.0.linear1.weight".into(),
+            vec![lowrank(mlp, h, 3, 0.5, Some((3 * h, mlp)), false)?],
+        );
+        patches.insert(
+            "single_blocks.0.linear2.weight".into(),
+            vec![lowrank(h, h + mlp, 2, -0.7, None, false)?],
+        );
+        patches.insert(
+            "final_layer.adaLN_modulation.1.weight".into(),
+            vec![lowrank(2 * h, h, 2, 1.0, None, true)?],
+        );
+        assert!(lora::needs_merge(&patches).is_empty());
+
+        let f32q = candle_core::quantized::GgmlDType::F32;
+        // a) eingerechnet
+        let mut st = weights::PatchedSafetensors::open(&model_path, FLUX_PROBE)?;
+        st.set_patches(patches.clone());
+        let merged_file = dir.join("merged.gguf");
+        quantize::quantize_to_gguf(&st, quantize::FLUX_PREFIXES, f32q, &merged_file, &|_, _| {})?;
+        let merged = qflux::Flux::new(
+            &tiny_cfg(),
+            DType::F32,
+            qflux::Weights::from_gguf(&merged_file, &dev, &|_| false)?,
+        )?;
+        // b) Basis + Laufzeit-Adapter
+        let st = weights::PatchedSafetensors::open(&model_path, FLUX_PROBE)?;
+        let base_file = dir.join("base.gguf");
+        quantize::quantize_to_gguf(&st, quantize::FLUX_PREFIXES, f32q, &base_file, &|_, _| {})?;
+        let mut rt = qflux::Flux::new(
+            &tiny_cfg(),
+            DType::F32,
+            qflux::Weights::from_gguf(&base_file, &dev, &|_| false)?,
+        )?;
+        let (ad, skipped) = lora::build_adapters(&patches, &rt.linear_dims(), DType::F32)?;
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let n = rt.set_loras(
+            ad.into_iter()
+                .map(|(k, (down_t, up_t))| (k, qflux::LoraAdapter { down_t, up_t }))
+                .collect(),
+        );
+        assert_eq!(n, 4);
+        assert!(rt.lora_bytes() > 0);
+
+        let (hh, ww) = (64usize, 48usize);
+        let (lh, lw) = (hh / 8, ww / 8);
+        let b = 1;
+        let txt = Tensor::randn(0f32, 1., (b, 8, 4096), &dev)?;
+        let txt_ids = Tensor::zeros((b, 8, 3), DType::F32, &dev)?;
+        let vec = Tensor::randn(0f32, 1., (b, 768), &dev)?;
+        let ids = img_ids(lh, lw, b, &dev)?;
+        let g = Tensor::full(3.5f32, b, &dev)?;
+        let t = Tensor::full(0.6f32, b, &dev)?;
+        let x = pack(&seeded_noise(&[5], lh, lw, 0)?)?;
+        let fwd =
+            |m: &qflux::Flux| WithForward::forward(m, &x, &ids, &txt, &txt_ids, &t, &vec, Some(&g));
+        let a = fwd(&merged)?;
+        let r = fwd(&rt)?;
+        let rel = ((&a - &r)?.sqr()?.mean_all()?.to_scalar::<f32>()?
+            / a.sqr()?.mean_all()?.to_scalar::<f32>()?)
+        .sqrt();
+        assert!(rel < 1e-4, "Laufzeit-LoRA weicht ab: {rel}");
+        // Ohne Adapter muss das Ergebnis messbar anders sein (sonst prüft der Test nichts).
+        rt.set_loras(HashMap::new());
+        let plain = fwd(&rt)?;
+        let diff = ((&a - &plain)?.sqr()?.mean_all()?.to_scalar::<f32>()?
+            / a.sqr()?.mean_all()?.to_scalar::<f32>()?)
+        .sqrt();
+        assert!(diff > 1e-3, "LoRA wirkt nicht: {diff}");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

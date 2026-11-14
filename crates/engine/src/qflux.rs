@@ -8,14 +8,180 @@
 //! * Rechnen in bf16/f16 statt f32 (halber Aktivierungsspeicher, Tensor-Cores für die
 //!   Attention); RoPE wie bei BFL in f32
 //! * Große Matrixprodukte in Zeilenblöcken (kleinere Spitzen im VRAM)
+//! * Gewichte einzelner Schichten können im Arbeitsspeicher liegen und werden dann für
+//!   jeden Aufruf kurz auf die GPU kopiert ([`Flux::rebalance`]) – so bleibt immer die
+//!   eingestellte VRAM-Reserve frei
+//! * LoRAs zur Laufzeit ([`Flux::set_loras`]): y = W·x + up·(down·x), ohne neu zu quantisieren
 #![allow(clippy::too_many_arguments)]
 
 use candle_core as candle;
-use candle_core::quantized::QMatMul;
-use candle_core::{DType, IndexOp, Module, Result, Tensor, D};
+use candle_core::quantized::{gguf_file, QMatMul, QStorage, QTensor};
+use candle_core::{DType, Device, IndexOp, Module, Result, Shape, Tensor, D};
 use candle_nn::{LayerNorm, RmsNorm};
 use candle_transformers::models::flux::model::{Config, EmbedNd};
-use candle_transformers::quantized_var_builder::VarBuilder;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+/// GGUF-Gewichte. Jeder Tensor liegt entweder auf dem Rechengerät oder (ausgelagert)
+/// im Arbeitsspeicher; ausgelagerte Linear-Gewichte werden pro Aufruf hochkopiert.
+#[derive(Clone)]
+pub struct Weights {
+    data: Arc<HashMap<String, Arc<QTensor>>>,
+    path: Vec<String>,
+    device: Device,
+}
+
+type VarBuilder = Weights;
+
+impl Weights {
+    /// Lädt eine GGUF-Datei (in Dateireihenfolge – schont Festplatten). Tensoren, für die
+    /// `on_cpu(name)` gilt, bleiben im Arbeitsspeicher.
+    pub fn from_gguf(p: &Path, device: &Device, on_cpu: &dyn Fn(&str) -> bool) -> Result<Self> {
+        let mut file = std::fs::File::open(p)?;
+        let content = gguf_file::Content::read(&mut file)?;
+        let mut names: Vec<(&String, u64)> = content
+            .tensor_infos
+            .iter()
+            .map(|(n, ti)| (n, ti.offset))
+            .collect();
+        names.sort_by_key(|(_, off)| *off);
+        let mut data = HashMap::with_capacity(names.len());
+        for (name, _) in names {
+            let dev = if on_cpu(name) { &Device::Cpu } else { device };
+            data.insert(
+                name.clone(),
+                Arc::new(content.tensor(&mut file, name, dev)?),
+            );
+        }
+        Ok(Self {
+            data: Arc::new(data),
+            path: Vec::new(),
+            device: device.clone(),
+        })
+    }
+
+    pub fn pp<S: ToString>(&self, s: S) -> Self {
+        let mut path = self.path.clone();
+        path.push(s.to_string());
+        Self {
+            data: self.data.clone(),
+            path,
+            device: self.device.clone(),
+        }
+    }
+
+    fn full_name(&self, name: &str) -> String {
+        if self.path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}.{name}", self.path.join("."))
+        }
+    }
+
+    pub fn get<S: Into<Shape>>(&self, s: S, name: &str) -> Result<Arc<QTensor>> {
+        let path = self.full_name(name);
+        let Some(t) = self.data.get(&path) else {
+            candle::bail!("Tensor fehlt im GGUF: {path}")
+        };
+        let shape = s.into();
+        if t.shape() != &shape {
+            candle::bail!(
+                "Form passt nicht für {path}: {:?} statt {shape:?}",
+                t.shape()
+            )
+        }
+        Ok(t.clone())
+    }
+
+    /// Rechengerät (ausgelagerte Tensoren liegen trotzdem im Arbeitsspeicher).
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+}
+
+/// Name, Form und Größe (Bytes) aller Tensoren einer GGUF-Datei – nur der Kopf wird gelesen.
+pub fn gguf_tensor_infos(p: &Path) -> Result<Vec<(String, Vec<usize>, usize)>> {
+    let mut file = std::fs::File::open(p)?;
+    let content = gguf_file::Content::read(&mut file)?;
+    Ok(content
+        .tensor_infos
+        .iter()
+        .map(|(n, ti)| {
+            let bytes =
+                ti.shape.elem_count() / ti.ggml_dtype.block_size() * ti.ggml_dtype.type_size();
+            (n.clone(), ti.shape.dims().to_vec(), bytes)
+        })
+        .collect())
+}
+
+/// Kopie eines quantisierten Tensors auf `dev` (hoch auf die GPU oder zurück in den RAM).
+pub fn copy_qtensor(q: &QTensor, dev: &Device) -> Result<QTensor> {
+    let storage = QStorage::from_data(q.data()?, dev, q.dtype())?;
+    QTensor::new(storage, q.shape().clone())
+}
+
+/// Auslagerungs-Reihenfolge: zuerst die Single-Blöcke von hinten, dann die Double-Blöcke
+/// von hinten. Kleine Schichten außerhalb der Blöcke bleiben immer auf der GPU.
+fn offload_key(name: &str) -> Option<(u8, std::cmp::Reverse<usize>, String)> {
+    let mut it = name.split('.');
+    let group = match it.next()? {
+        "single_blocks" => 0,
+        "double_blocks" => 1,
+        _ => return None,
+    };
+    let idx: usize = it.next()?.parse().ok()?;
+    Some((group, std::cmp::Reverse(idx), name.to_string()))
+}
+
+/// Welche Linear-Schichten (Name ohne `.weight`) im Arbeitsspeicher liegen sollen, damit
+/// mindestens `want` Bytes ausgelagert sind. Gleiche Eingabe → gleiche Auswahl.
+pub fn offload_set(
+    items: impl IntoIterator<Item = (String, usize)>,
+    want: usize,
+) -> HashSet<String> {
+    let mut v: Vec<_> = items
+        .into_iter()
+        .filter(|(_, s)| *s > 0)
+        .filter_map(|(n, s)| offload_key(&n).map(|k| (k, n, s)))
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut acc = 0;
+    let mut set = HashSet::new();
+    for (_, n, s) in v {
+        if acc >= want {
+            break;
+        }
+        acc += s;
+        set.insert(n);
+    }
+    set
+}
+
+/// Linear-Gewichte (Name ohne `.weight`, Bytes) aus [`gguf_tensor_infos`] – für [`offload_set`].
+pub fn linear_weight_sizes(infos: &[(String, Vec<usize>, usize)]) -> Vec<(String, usize)> {
+    infos
+        .iter()
+        .filter(|(_, shape, _)| shape.len() == 2)
+        .filter_map(|(n, _, b)| n.strip_suffix(".weight").map(|s| (s.to_string(), *b)))
+        .collect()
+}
+
+/// LoRA zur Laufzeit: y += (x · down_t) · up_t. Stärke und alpha/Rang stecken in `up_t`.
+/// Liegt in der Rechen-dtype auf dem Rechengerät.
+#[derive(Debug, Clone)]
+pub struct LoraAdapter {
+    /// (in, Rang)
+    pub down_t: Tensor,
+    /// (Rang, out)
+    pub up_t: Tensor,
+}
+
+impl LoraAdapter {
+    pub fn bytes(&self) -> usize {
+        (self.down_t.elem_count() + self.up_t.elem_count()) * self.down_t.dtype().size_in_bytes()
+    }
+}
 
 /// Optionales Profiling (nur für Messungen, z. B. `examples/bench.rs`): synchronisiert
 /// die GPU vor/nach jedem Abschnitt und summiert die Zeiten je Kategorie.
@@ -69,11 +235,16 @@ const ROW_BLOCK: usize = 1024;
 
 /// Quantisierte Linear-Schicht: akzeptiert nicht-zusammenhängende Eingaben,
 /// rechnet in der Eingabe-dtype und teilt sehr große Produkte in Zeilenblöcke.
+/// Das Gewicht darf im Arbeitsspeicher liegen (wird dann pro Aufruf hochkopiert).
 #[derive(Debug, Clone)]
 struct Linear {
+    /// GGUF-Name ohne `.weight`, z. B. `single_blocks.3.linear1`
+    name: String,
     weight: QMatMul,
     bias: Option<Tensor>,
+    in_dim: usize,
     out_dim: usize,
+    lora: Option<LoraAdapter>,
 }
 
 impl Module for Linear {
@@ -84,35 +255,77 @@ impl Module for Linear {
 
 impl Linear {
     fn forward_inner(&self, x: &Tensor) -> Result<Tensor> {
+        // Ausgelagertes Gewicht für diesen Aufruf auf die GPU kopieren (danach wieder frei).
+        let staged;
+        let w = match &self.weight {
+            QMatMul::QTensor(q) if !q.device().same_device(x.device()) => {
+                staged = QMatMul::from_qtensor(copy_qtensor(q, x.device())?)?;
+                &staged
+            }
+            w => w,
+        };
         let x = if x.is_contiguous() {
             x.clone()
         } else {
             x.contiguous()?
         };
-        let dims = x.dims().to_vec();
-        let k = *dims.last().unwrap_or(&1);
+        let mut dims = x.dims().to_vec();
+        let k = dims.pop().unwrap_or(1);
         let rows = x.elem_count() / k.max(1);
+        let x2 = x.reshape((rows, k))?;
+        let apply = |xc: &Tensor| -> Result<Tensor> {
+            let y = w.forward(xc)?;
+            match &self.lora {
+                Some(a) => y + xc.matmul(&a.down_t)?.matmul(&a.up_t)?,
+                None => Ok(y),
+            }
+        };
         let big = rows * self.out_dim > SPLIT_ELEMS || rows * k > SPLIT_ELEMS / 2;
         let y = if rows > ROW_BLOCK && big {
-            let x2 = x.reshape((rows, k))?;
             let mut parts = Vec::with_capacity(rows.div_ceil(ROW_BLOCK));
             let mut start = 0;
             while start < rows {
                 let len = ROW_BLOCK.min(rows - start);
-                parts.push(self.weight.forward(&x2.narrow(0, start, len)?)?);
+                parts.push(apply(&x2.narrow(0, start, len)?)?);
                 start += len;
             }
-            let mut out_dims = dims;
-            out_dims.pop();
-            out_dims.push(self.out_dim);
-            Tensor::cat(&parts, 0)?.reshape(out_dims)?
+            Tensor::cat(&parts, 0)?
         } else {
-            self.weight.forward(&x)?
+            apply(&x2)?
         };
+        dims.push(self.out_dim);
+        let y = y.reshape(dims)?;
         match &self.bias {
             Some(b) => y.broadcast_add(b),
             None => Ok(y),
         }
+    }
+
+    fn qtensor(&self) -> Option<&Arc<QTensor>> {
+        match &self.weight {
+            QMatMul::QTensor(q) => Some(q),
+            _ => None,
+        }
+    }
+
+    /// Größe des (quantisierten) Gewichts in Bytes; 0 bei unquantisierten Matrizen.
+    fn weight_bytes(&self) -> usize {
+        self.qtensor()
+            .map(|q| q.storage_size_in_bytes())
+            .unwrap_or(0)
+    }
+
+    fn on_cpu(&self) -> bool {
+        self.qtensor().map(|q| q.device().is_cpu()).unwrap_or(false)
+    }
+
+    fn move_to(&mut self, dev: &Device) -> Result<()> {
+        if let Some(q) = self.qtensor() {
+            if !q.device().same_device(dev) {
+                self.weight = QMatMul::QTensor(Arc::new(copy_qtensor(q, dev)?));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -134,14 +347,19 @@ fn linear_b(
     };
     let w = vb.get((out_dim, in_dim), "weight")?;
     let weight = match QMatMul::from_arc(w)? {
-        // Unquantisiert gespeicherte Matrizen (selten) in der Rechen-dtype halten.
-        QMatMul::Tensor(w) | QMatMul::TensorF16(w) => QMatMul::Tensor(w.to_dtype(dt)?),
+        // Unquantisiert gespeicherte Matrizen (selten) in der Rechen-dtype auf dem Rechengerät.
+        QMatMul::Tensor(w) | QMatMul::TensorF16(w) => {
+            QMatMul::Tensor(w.to_dtype(dt)?.to_device(vb.device())?)
+        }
         q => q,
     };
     Ok(Linear {
+        name: vb.path.join("."),
         weight,
         bias,
+        in_dim,
         out_dim,
+        lora: None,
     })
 }
 
@@ -675,6 +893,7 @@ pub struct Flux {
     single_blocks: Vec<SingleStreamBlock>,
     final_layer: LastLayer,
     dtype: DType,
+    device: Device,
 }
 
 impl Flux {
@@ -723,7 +942,164 @@ impl Flux {
             single_blocks,
             final_layer,
             dtype,
+            device: vb.device().clone(),
         })
+    }
+
+    /// Alle Linear-Schichten (für Auslagerung und LoRA).
+    fn lins(&self) -> Vec<&Linear> {
+        let mut v = vec![
+            &self.img_in,
+            &self.txt_in,
+            &self.time_in.in_layer,
+            &self.time_in.out_layer,
+            &self.vector_in.in_layer,
+            &self.vector_in.out_layer,
+        ];
+        if let Some(g) = &self.guidance_in {
+            v.extend([&g.in_layer, &g.out_layer]);
+        }
+        for b in &self.double_blocks {
+            v.extend([
+                &b.img_mod.lin,
+                &b.img_attn.qkv,
+                &b.img_attn.proj,
+                &b.img_mlp.lin1,
+                &b.img_mlp.lin2,
+                &b.txt_mod.lin,
+                &b.txt_attn.qkv,
+                &b.txt_attn.proj,
+                &b.txt_mlp.lin1,
+                &b.txt_mlp.lin2,
+            ]);
+        }
+        for b in &self.single_blocks {
+            v.extend([&b.linear1, &b.linear2, &b.modulation.lin]);
+        }
+        v.extend([
+            &self.final_layer.linear,
+            &self.final_layer.ada_ln_modulation,
+        ]);
+        v
+    }
+
+    fn lins_mut(&mut self) -> Vec<&mut Linear> {
+        let mut v = vec![
+            &mut self.img_in,
+            &mut self.txt_in,
+            &mut self.time_in.in_layer,
+            &mut self.time_in.out_layer,
+            &mut self.vector_in.in_layer,
+            &mut self.vector_in.out_layer,
+        ];
+        if let Some(g) = &mut self.guidance_in {
+            v.extend([&mut g.in_layer, &mut g.out_layer]);
+        }
+        for b in &mut self.double_blocks {
+            v.extend([
+                &mut b.img_mod.lin,
+                &mut b.img_attn.qkv,
+                &mut b.img_attn.proj,
+                &mut b.img_mlp.lin1,
+                &mut b.img_mlp.lin2,
+                &mut b.txt_mod.lin,
+                &mut b.txt_attn.qkv,
+                &mut b.txt_attn.proj,
+                &mut b.txt_mlp.lin1,
+                &mut b.txt_mlp.lin2,
+            ]);
+        }
+        for b in &mut self.single_blocks {
+            v.extend([&mut b.linear1, &mut b.linear2, &mut b.modulation.lin]);
+        }
+        v.extend([
+            &mut self.final_layer.linear,
+            &mut self.final_layer.ada_ln_modulation,
+        ]);
+        v
+    }
+
+    /// (out, in) je Linear-Schicht (Name ohne `.weight`) – für den Bau von LoRA-Adaptern.
+    pub fn linear_dims(&self) -> HashMap<String, (usize, usize)> {
+        self.lins()
+            .into_iter()
+            .map(|l| (l.name.clone(), (l.out_dim, l.in_dim)))
+            .collect()
+    }
+
+    /// Bytes der Linear-Gewichte, die gerade im Arbeitsspeicher liegen (0 auf der CPU).
+    pub fn offloaded_bytes(&self) -> usize {
+        if self.device.is_cpu() {
+            return 0;
+        }
+        self.lins()
+            .iter()
+            .filter(|l| l.on_cpu())
+            .map(|l| l.weight_bytes())
+            .sum()
+    }
+
+    /// Bytes aller quantisierten Linear-Gewichte.
+    pub fn weight_bytes(&self) -> usize {
+        self.lins().iter().map(|l| l.weight_bytes()).sum()
+    }
+
+    /// So verteilen, dass mindestens `want` Bytes Gewichte im Arbeitsspeicher liegen
+    /// (Rest auf der GPU). Zuerst wird ausgelagert (schafft Platz), dann zurückgeholt.
+    pub fn rebalance(&mut self, want: usize) -> Result<()> {
+        if self.device.is_cpu() {
+            return Ok(());
+        }
+        let set = offload_set(
+            self.lins()
+                .iter()
+                .map(|l| (l.name.clone(), l.weight_bytes())),
+            want,
+        );
+        let dev = self.device.clone();
+        for l in self.lins_mut() {
+            if set.contains(&l.name) && !l.on_cpu() {
+                l.move_to(&Device::Cpu)?;
+            }
+        }
+        crate::gpu::release(&dev);
+        for l in self.lins_mut() {
+            if !set.contains(&l.name) && l.on_cpu() {
+                l.move_to(&dev)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// LoRA-Adapter setzen (Schlüssel = Schichtname ohne `.weight`). Schichten ohne Eintrag
+    /// verlieren ihren Adapter. Liefert die Zahl der Schichten mit Adapter.
+    pub fn set_loras(&mut self, mut adapters: HashMap<String, LoraAdapter>) -> usize {
+        let mut n = 0;
+        for l in self.lins_mut() {
+            l.lora = adapters.remove(&l.name);
+            n += usize::from(l.lora.is_some());
+        }
+        if !adapters.is_empty() {
+            log::warn!("{} LoRA-Adapter ohne passende Schicht", adapters.len());
+        }
+        n
+    }
+
+    /// VRAM der aktiven LoRA-Adapter in Bytes.
+    pub fn lora_bytes(&self) -> usize {
+        self.lins()
+            .iter()
+            .filter_map(|l| l.lora.as_ref())
+            .map(LoraAdapter::bytes)
+            .sum()
+    }
+
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    pub fn device(&self) -> &Device {
+        &self.device
     }
 }
 
@@ -790,6 +1166,43 @@ mod tests {
         let fr0 = pe.get_on_dim(D::Minus1, 0)?;
         let fr1 = pe.get_on_dim(D::Minus1, 1)?;
         (fr0.broadcast_mul(&x0)? + fr1.broadcast_mul(&x1)?)?.reshape((b, h, t, d))
+    }
+
+    #[test]
+    fn offload_order_prefers_last_single_blocks() {
+        let items: Vec<(String, usize)> = [
+            ("img_in", 10),
+            ("double_blocks.0.img_attn.qkv", 100),
+            ("double_blocks.1.img_attn.qkv", 100),
+            ("single_blocks.0.linear1", 50),
+            ("single_blocks.1.linear1", 50),
+            ("single_blocks.1.linear2", 30),
+            ("single_blocks.10.linear1", 0),
+        ]
+        .iter()
+        .map(|(n, s)| (n.to_string(), *s))
+        .collect();
+        let names = |want| {
+            let mut v: Vec<String> = offload_set(items.clone(), want).into_iter().collect();
+            v.sort();
+            v
+        };
+        assert!(names(0).is_empty());
+        assert_eq!(
+            names(60),
+            ["single_blocks.1.linear1", "single_blocks.1.linear2"]
+        );
+        assert_eq!(
+            names(150),
+            [
+                "double_blocks.1.img_attn.qkv",
+                "single_blocks.0.linear1",
+                "single_blocks.1.linear1",
+                "single_blocks.1.linear2"
+            ]
+        );
+        // Alles außer den Schichten außerhalb der Blöcke (und leeren).
+        assert_eq!(names(usize::MAX).len(), 5);
     }
 
     #[test]

@@ -140,11 +140,11 @@ impl FluxQuant {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PerformanceSettings {
-    /// Quantisierung des FLUX-Transformers beim Laden (LoRAs werden vorher eingerechnet).
+    /// Quantisierung des FLUX-Transformers beim Laden (LoRAs kommen zur Laufzeit dazu).
     pub flux_quant: FluxQuant,
     /// Ordner für quantisierte Modelle (Cache). Leer = `cache` neben der Konfiguration.
     pub cache_dir: Option<PathBuf>,
-    /// Wie viele quantisierte Varianten (Modell + LoRA-Set) im Cache bleiben.
+    /// Wie viele quantisierte Modelle im Cache bleiben.
     pub cache_keep: usize,
     /// CUDA-Gerät (0 = erste GPU).
     pub cuda_device: usize,
@@ -156,6 +156,9 @@ pub struct PerformanceSettings {
     pub text_encoder_cpu: bool,
     /// VAE immer auf der CPU halten (spart ~0,3 GB, dekodiert langsamer).
     pub vae_on_cpu: bool,
+    /// So viel VRAM (MB) bleibt immer frei – für Monitor/Desktop und andere Programme.
+    /// FluxForge lagert lieber Teile von FLUX in den Arbeitsspeicher aus, als die Karte zu füllen.
+    pub vram_reserve_mb: u32,
     pub preview: PreviewMethod,
     /// Vorschau alle N Schritte (1 = jeder Schritt).
     pub preview_every: u32,
@@ -172,6 +175,7 @@ impl Default for PerformanceSettings {
             offload_text_encoders: true,
             text_encoder_cpu: true,
             vae_on_cpu: false,
+            vram_reserve_mb: 1024,
             preview: PreviewMethod::Approx,
             preview_every: 1,
         }

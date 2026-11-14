@@ -399,6 +399,126 @@ pub fn build_patches(
     report
 }
 
+/// Ziele, die sich nicht zur Laufzeit anwenden lassen (Voll-Differenzen, Bias, Normen) –
+/// dafür muss die LoRA ins Gewicht eingerechnet werden.
+pub fn needs_merge(patches: &HashMap<String, Vec<Patch>>) -> Vec<String> {
+    let mut v: Vec<String> = patches
+        .iter()
+        .filter(|(target, list)| {
+            !target.ends_with(".weight")
+                || list
+                    .iter()
+                    .any(|p| !matches!(p.kind, PatchKind::LowRank { .. }))
+        })
+        .map(|(t, _)| t.clone())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Laufzeit-Adapter je Schichtname: (down_t (in, R), up_t (R, out)).
+pub type Adapters = HashMap<String, (Tensor, Tensor)>;
+
+/// Alle LowRank-Patches einer Schicht zu einem Laufzeit-Adapter zusammenfassen:
+/// Ränge werden aneinandergehängt, Zeilen-Ausschnitte (fusioniertes qkv) mit Nullen
+/// aufgefüllt, Hälftentausch und Stärke in `up` eingerechnet. Ergebnis je Schichtname
+/// (ohne `.weight`): (down_t (in, R), up_t (R, out)) in `dt` auf der CPU.
+/// `dims`: (out, in) je Schicht. Nicht passende Ziele werden übersprungen und gemeldet.
+pub fn build_adapters(
+    patches: &HashMap<String, Vec<Patch>>,
+    dims: &HashMap<String, (usize, usize)>,
+    dt: DType,
+) -> Result<(Adapters, Vec<String>)> {
+    let mut out = HashMap::new();
+    let mut skipped = Vec::new();
+    'targets: for (target, list) in patches {
+        let Some(name) = target.strip_suffix(".weight") else {
+            skipped.push(target.clone());
+            continue;
+        };
+        let Some(&(n_out, n_in)) = dims.get(name) else {
+            skipped.push(target.clone());
+            continue;
+        };
+        let mut ups = Vec::with_capacity(list.len());
+        let mut downs = Vec::with_capacity(list.len());
+        for p in list {
+            let PatchKind::LowRank { up, down } = &p.kind else {
+                skipped.push(target.clone());
+                continue 'targets;
+            };
+            let flat = |t: &Tensor| -> Result<Tensor> {
+                let t = t.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+                if t.rank() > 2 {
+                    t.flatten_from(1)
+                } else {
+                    Ok(t)
+                }
+            };
+            let (mut up, down) = (flat(up)?, flat(down)?);
+            let r = down.dim(0)?;
+            let len = p.rows.map(|(_, l)| l).unwrap_or(n_out);
+            if down.dim(1)? != n_in || up.dims() != [len, r] {
+                log::warn!(
+                    "LoRA-Form passt nicht zu {target}: up {:?}, down {:?}, Schicht ({n_out}, {n_in})",
+                    up.dims(),
+                    down.dims()
+                );
+                skipped.push(target.clone());
+                continue 'targets;
+            }
+            up = (up * p.scale as f64)?;
+            if p.swap_halves {
+                let h = up.dim(0)? / 2;
+                up = Tensor::cat(&[up.narrow(0, h, h)?, up.narrow(0, 0, h)?], 0)?;
+            }
+            if let Some((start, len)) = p.rows {
+                if start + len > n_out {
+                    skipped.push(target.clone());
+                    continue 'targets;
+                }
+                let mut parts = Vec::with_capacity(3);
+                if start > 0 {
+                    parts.push(Tensor::zeros((start, r), DType::F32, &Device::Cpu)?);
+                }
+                parts.push(up);
+                if start + len < n_out {
+                    parts.push(Tensor::zeros(
+                        (n_out - start - len, r),
+                        DType::F32,
+                        &Device::Cpu,
+                    )?);
+                }
+                up = Tensor::cat(&parts, 0)?;
+            }
+            ups.push(up);
+            downs.push(down);
+        }
+        if ups.is_empty() {
+            continue;
+        }
+        let up = Tensor::cat(&ups, 1)?; // (out, R)
+        let down = Tensor::cat(&downs, 0)?; // (R, in)
+        out.insert(
+            name.to_string(),
+            (
+                down.t()?.contiguous()?.to_dtype(dt)?,
+                up.t()?.contiguous()?.to_dtype(dt)?,
+            ),
+        );
+    }
+    skipped.sort();
+    skipped.dedup();
+    Ok((out, skipped))
+}
+
+/// Patches ohne die genannten Ziele (z. B. nicht anwendbare bei GGUF-Modellen).
+pub fn without_targets(patches: &mut HashMap<String, Vec<Patch>>, targets: &[String]) {
+    for t in targets {
+        patches.remove(t);
+    }
+}
+
 /// Schlüssel, die keinem Modell zugeordnet wurden (für die Warnung im Log).
 pub fn unmatched(lora: &LoraFile, used: &HashSet<String>) -> Vec<String> {
     let mut v: Vec<String> = lora

@@ -57,4 +57,12 @@ pub const T5_TOKENS: &str =
 
 pub const LORA: &str = "Klick = LoRA mit Standardgewicht in den Prompt einfügen.\n\
 Gewicht 0,6–1,2 üblich; negativ kehrt den Effekt um.\n\
-LoRAs werden beim Laden eingerechnet → kein Tempoverlust beim Sampling.";
+LoRAs wirken zur Laufzeit: Wechsel oder neues Gewicht in Sekunden, ohne Neuquantisieren.
+Kostet etwas VRAM (≈ Dateigröße der LoRA) und ~1–3 % Tempo pro Schritt.";
+
+pub const VRAM_RESERVE: &str = "So viel Grafikspeicher bleibt immer frei – für Monitor, Desktop und andere Programme.\n\
+FluxForge setzt beim Start eine feste Obergrenze (freier VRAM − Reserve) und überschreitet sie nie.\n\
+Passt FLUX nicht ganz darunter, bleiben einzelne Schichten im Arbeitsspeicher und werden pro Schritt\n\
+kurz auf die Karte kopiert (etwa 0,1 s je GB und Schritt).\n\
+1024 MB (Standard) reicht für Windows-Desktop und Browser · mehr bei Videos/Spielen nebenbei ·\n\
+weniger = etwas schneller, aber riskanter. Eine Änderung lädt FLUX beim nächsten Bild neu.";

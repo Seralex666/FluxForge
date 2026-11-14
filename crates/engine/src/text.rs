@@ -49,7 +49,7 @@ enum T5Model {
     Streamed { model: StreamedT5, dev: Device },
 }
 
-/// Mindestens so viel freier VRAM (zusätzlich zu einem Block), sonst rechnet T5 auf der CPU.
+/// So viel Platz (zusätzlich zu einem Block) braucht T5 auf der GPU, sonst rechnet er auf der CPU.
 const T5_GPU_RESERVE: usize = 256 << 20;
 
 impl T5Model {
@@ -57,8 +57,9 @@ impl T5Model {
         match self {
             Self::Full(m) => m.forward(&Tensor::new(ids, dev)?.unsqueeze(0)?),
             Self::Streamed { model, dev } => {
-                let target = match crate::gpu::mem_info(dev) {
-                    Some((free, _)) if free > model.block_bytes() + T5_GPU_RESERVE => dev.clone(),
+                // Platz unter der VRAM-Grenze (Reserve für den Monitor bleibt unangetastet).
+                let target = match crate::gpu::available(dev) {
+                    Some(avail) if avail > model.block_bytes() + T5_GPU_RESERVE => dev.clone(),
                     Some(_) => {
                         log::warn!("Zu wenig VRAM für T5-Blöcke – rechne T5 auf der CPU");
                         Device::Cpu

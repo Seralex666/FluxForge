@@ -9,7 +9,6 @@
 use anyhow::Result;
 use candle_core::{DType, Device, Module, Tensor};
 use candle_transformers::models::flux::{model::Config, WithForward};
-use candle_transformers::quantized_var_builder::VarBuilder;
 use fluxforge_engine::{gpu, qflux};
 use std::time::Instant;
 
@@ -27,7 +26,7 @@ fn main() -> Result<()> {
     println!("Gerät: {dev:?}, Rechen-dtype {dt:?}, Bild {w}×{h}");
 
     let t = Instant::now();
-    let vb = VarBuilder::from_gguf(path, &dev)?;
+    let vb = qflux::Weights::from_gguf(std::path::Path::new(path), &dev, &|_| false)?;
     let model = qflux::Flux::new(&Config::dev(), dt, vb.clone())?;
     dev.synchronize()?;
     println!(

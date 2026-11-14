@@ -52,10 +52,18 @@ cargo build --release --features cuda
 
 ### 12-GB-Karten (RTX 3060 usw.)
 
-Standard ist „FLUX quantisieren: Q6“. Beim ersten Start mit einem Modell (und
-bei jeder neuen LoRA-Kombination) wird FLUX einmalig mit eingemischten LoRAs
-in ein ~9,8-GB-GGUF umgewandelt und im Cache-Ordner abgelegt; danach lädt es
-direkt. Die Text-Encoder werden während des Samplings entladen.
+Standard ist „FLUX quantisieren: Q6“. Beim ersten Start mit einem Modell wird
+FLUX einmalig in ein ~9,8-GB-GGUF umgewandelt und im Cache-Ordner abgelegt
+(am besten auf einer SSD); danach lädt es direkt. LoRAs werden zur Laufzeit
+angewendet – Wechsel und neue Gewichte kosten Sekunden, kein Neuquantisieren.
+T5 liegt als Q8 im Arbeitsspeicher und wird für einen neuen Prompt Block für
+Block auf der GPU gerechnet.
+
+**VRAM-Reserve** (Einstellungen → Leistung, Standard 1024 MB): FluxForge setzt
+beim Start eine feste Obergrenze „freier VRAM − Reserve“ und überschreitet sie
+nie, damit Monitor und Desktop immer Luft haben. Passt FLUX samt Aktivierungen
+nicht darunter, bleiben einzelne Schichten im Arbeitsspeicher und werden pro
+Schritt kurz auf die Karte kopiert (etwa 0,1 s je GB und Schritt).
 
 Ohne `--features cuda` läuft alles auf der CPU (nur zum Testen sinnvoll).
 

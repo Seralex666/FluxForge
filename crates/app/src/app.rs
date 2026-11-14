@@ -1208,11 +1208,22 @@ impl App {
                 })
                 .response
                 .on_hover_text(
-                    "Wandelt FLUX (inkl. eingemischter LoRAs) beim ersten Laden in ein kompaktes Format um \
-                     und speichert es im Cache. Q6 (~9,8 GB) passt auf 12-GB-Karten bei kaum sichtbarem \
-                     Qualitätsverlust; Q8 (~12,7 GB) ist genauer, braucht aber 16 GB. „Aus“ lädt das Modell \
-                     in bf16 (~24 GB). Jede neue LoRA-Kombination erzeugt einmalig eine neue Cache-Datei (~1–3 min).",
+                    "Wandelt FLUX beim ersten Laden in ein kompaktes Format um und speichert es im Cache. \
+                     Q6 (~9,8 GB) läuft auf 12-GB-Karten bei kaum sichtbarem Qualitätsverlust (was nicht unter \
+                     die VRAM-Grenze passt, bleibt im Arbeitsspeicher); Q8 (~12,7 GB) ist genauer, braucht aber \
+                     16 GB. „Aus“ lädt das Modell in bf16 (~24 GB). LoRAs werden zur Laufzeit angewendet und \
+                     brauchen keine eigene Cache-Datei (Ausnahme: seltene LoRAs mit Voll-Differenzen).",
                 );
+                let reserve = ui
+                    .add(
+                        egui::Slider::new(&mut pf.vram_reserve_mb, 256..=4096)
+                            .step_by(128.0)
+                            .suffix(" MB")
+                            .text("VRAM-Reserve (immer frei)"),
+                    )
+                    .on_hover_text(help::VRAM_RESERVE);
+                // Erst beim Loslassen anwenden: eine neue Reserve lädt FLUX neu.
+                apply_engine |= reserve.drag_stopped() || (reserve.changed() && !reserve.dragged());
                 ui.horizontal(|ui| {
                     ui.label("Cache-Ordner:");
                     let mut s = pf.cache_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
