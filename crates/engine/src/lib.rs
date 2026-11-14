@@ -867,6 +867,8 @@ impl Engine {
         };
 
         let preview_every = self.perf.preview_every.max(1) as usize;
+        let mut min_free = usize::MAX;
+        gpu::take_peaks(dev); // Höchststände ab hier messen
         let preview_mode = self.perf.preview;
         let vae = self.vae.as_ref().map(|v| (&v.1, &v.2, v.3));
         let mut on_step = |s: sampler::StepInfo| {
@@ -894,10 +896,11 @@ impl Engine {
                     log::info!("Nach Schritt 1: {d}");
                 }
             }
-            // Wird der VRAM knapp, ungenutzten Pool-Speicher zurückgeben, bevor
-            // Windows in den System-RAM auslagert.
+            // Fällt der freie VRAM unter die Reserve (z. B. weil andere Programme mehr
+            // brauchen), ungenutzten Pool-Speicher sofort an den Treiber zurückgeben.
             if let Some((free, _)) = gpu::mem_info(dev) {
-                if free < LOW_VRAM {
+                min_free = min_free.min(free);
+                if free < gpu::reserve().max(LOW_VRAM) {
                     gpu::release(dev);
                 }
             }
@@ -924,6 +927,7 @@ impl Engine {
             &mut on_step,
         )?;
 
+        let sample_peaks = gpu::take_peaks(dev);
         let (vae, vdev, vdt) = self
             .vae
             .as_ref()
@@ -936,7 +940,24 @@ impl Engine {
             let img = vae_decode(vae, vdev, vdt, &latent.narrow(0, i, 1)?)?;
             images.extend(preview::decoded_to_images(&img)?);
         }
+        let vae_peaks = gpu::take_peaks(dev);
         gpu::release(dev);
+        if let (Some((su, sr)), Some((vu, vr))) = (sample_peaks, vae_peaks) {
+            log::info!(
+                "VRAM-Höchststände (MB): Sampling belegt {} / reserviert {}, VAE belegt {} / \
+                 reserviert {}, Grenze {}, minimal frei beim Sampling {}",
+                su >> 20,
+                sr >> 20,
+                vu >> 20,
+                vr >> 20,
+                gpu::cap().map(|c| c >> 20).unwrap_or(0),
+                if min_free == usize::MAX {
+                    0
+                } else {
+                    min_free >> 20
+                }
+            );
+        }
         Ok((images, stopped))
     }
 }
@@ -1503,6 +1524,154 @@ mod e2e {
             / a.sqr()?.mean_all()?.to_scalar::<f32>()?)
         .sqrt();
         assert!(diff > 1e-3, "LoRA wirkt nicht: {diff}");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Nur mit GPU (sonst übersprungen): ausgelagerte Schichten rechnen bit-gleich,
+    /// Verschieben zwischen GPU und RAM ändert nichts, LoRA per cuBLAS-addmm (bf16)
+    /// stimmt mit der f32-Rechnung auf der CPU überein.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gpu_offload_and_runtime_lora() -> anyhow::Result<()> {
+        use lora::{Patch, PatchKind};
+        let Ok(gpu) = Device::new_cuda(0) else {
+            eprintln!("keine CUDA-GPU – Test übersprungen");
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let dir = std::env::temp_dir().join(format!("ff_gpuoff_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let vm = VarMap::new();
+        let _ =
+            flux::model::Flux::new(&tiny_cfg(), VarBuilder::from_varmap(&vm, DType::F32, &cpu))?;
+        let tensors: HashMap<String, Tensor> = vm
+            .data()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_tensor().clone()))
+            .collect();
+        let model_path = dir.join("tiny.safetensors");
+        candle_core::safetensors::save(&tensors, &model_path)?;
+        let st = weights::PatchedSafetensors::open(&model_path, FLUX_PROBE)?;
+        let gguf = dir.join("tiny_q8.gguf");
+        quantize::quantize_to_gguf(
+            &st,
+            quantize::FLUX_PREFIXES,
+            candle_core::quantized::GgmlDType::Q8_0,
+            &gguf,
+            &|_, _| {},
+        )?;
+        let load = |dev: &Device, dt: DType, off: bool| -> candle_core::Result<qflux::Flux> {
+            let on_cpu = move |n: &str| off && n.ends_with(".weight");
+            qflux::Flux::new(
+                &tiny_cfg(),
+                dt,
+                qflux::Weights::from_gguf(&gguf, dev, &on_cpu)?,
+            )
+        };
+        let (hh, ww) = (64usize, 64usize);
+        let (lh, lw) = (hh / 8, ww / 8);
+        let inputs = |dev: &Device| -> candle_core::Result<Vec<Tensor>> {
+            Ok(vec![
+                pack(&seeded_noise(&[3], lh, lw, 0)?)?.to_device(dev)?,
+                img_ids(lh, lw, 1, dev)?,
+                seeded_noise(&[4], 16, 16, 0)?
+                    .reshape((1, 16, 256))?
+                    .narrow(1, 0, 8)?
+                    .repeat((1, 1, 16))?
+                    .to_device(dev)?,
+                Tensor::zeros((1, 8, 3), DType::F32, dev)?,
+                Tensor::full(0.7f32, 1, dev)?,
+                seeded_noise(&[5], 3, 16, 0)?
+                    .reshape((1, 768))?
+                    .to_device(dev)?,
+                Tensor::full(3.5f32, 1, dev)?,
+            ])
+        };
+        let fwd = |m: &qflux::Flux, dev: &Device| -> candle_core::Result<Tensor> {
+            let i = inputs(dev)?;
+            WithForward::forward(m, &i[0], &i[1], &i[2], &i[3], &i[4], &i[5], Some(&i[6]))?
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)
+        };
+        let max_diff = |a: &Tensor, b: &Tensor| -> candle_core::Result<f32> {
+            (a - b)?.abs()?.max_all()?.to_scalar::<f32>()
+        };
+        let rel = |a: &Tensor, b: &Tensor| -> candle_core::Result<f32> {
+            Ok(((a - b)?.sqr()?.mean_all()?.to_scalar::<f32>()?
+                / a.sqr()?.mean_all()?.to_scalar::<f32>()?)
+            .sqrt())
+        };
+
+        // 1. Alles auf der GPU vs. alle Linear-Gewichte im RAM: bit-gleich.
+        let mut resident = load(&gpu, DType::BF16, false)?;
+        let mut offloaded = load(&gpu, DType::BF16, true)?;
+        assert_eq!(resident.offloaded_bytes(), 0);
+        assert_eq!(offloaded.offloaded_bytes(), offloaded.weight_bytes());
+        let a = fwd(&resident, &gpu)?;
+        assert_eq!(max_diff(&a, &fwd(&offloaded, &gpu)?)?, 0.0);
+        // 2. Zurückholen und teilweise auslagern ändert nichts.
+        offloaded.rebalance(0)?;
+        assert_eq!(offloaded.offloaded_bytes(), 0);
+        assert_eq!(max_diff(&a, &fwd(&offloaded, &gpu)?)?, 0.0);
+        resident.rebalance(resident.weight_bytes() / 3)?;
+        assert!(resident.offloaded_bytes() >= resident.weight_bytes() / 3);
+        assert_eq!(max_diff(&a, &fwd(&resident, &gpu)?)?, 0.0);
+
+        // 3. Laufzeit-LoRA auf der GPU (bf16, addmm) vs. CPU (f32).
+        let h = tiny_cfg().hidden_size;
+        let mut patches: HashMap<String, Vec<Patch>> = HashMap::new();
+        for (name, out, inp) in [
+            ("double_blocks.0.img_attn.qkv.weight", 3 * h, h),
+            ("single_blocks.0.linear2.weight", h, h + 2 * h),
+        ] {
+            patches.insert(
+                name.into(),
+                vec![Patch {
+                    kind: PatchKind::LowRank {
+                        up: Tensor::randn(0f32, 0.2, (out, 4), &cpu)?,
+                        down: Tensor::randn(0f32, 0.2, (4, inp), &cpu)?,
+                    },
+                    scale: 1.0,
+                    rows: None,
+                    swap_halves: false,
+                }],
+            );
+        }
+        let mut on_cpu_f32 = load(&cpu, DType::F32, false)?;
+        let reference_plain = fwd(&on_cpu_f32, &cpu)?;
+        let attach = |m: &mut qflux::Flux, dev: &Device, dt: DType| -> anyhow::Result<()> {
+            let (ad, skipped) = lora::build_adapters(&patches, &m.linear_dims(), dt)?;
+            assert!(skipped.is_empty());
+            let ad = ad
+                .into_iter()
+                .map(|(k, (d, u))| {
+                    Ok((
+                        k,
+                        qflux::LoraAdapter {
+                            down_t: d.to_device(dev)?,
+                            up_t: u.to_device(dev)?,
+                        },
+                    ))
+                })
+                .collect::<candle_core::Result<HashMap<_, _>>>()?;
+            assert_eq!(m.set_loras(ad), 2);
+            Ok(())
+        };
+        attach(&mut on_cpu_f32, &cpu, DType::F32)?;
+        attach(&mut resident, &gpu, DType::BF16)?;
+        let reference = fwd(&on_cpu_f32, &cpu)?;
+        let got = fwd(&resident, &gpu)?;
+        let effect = rel(&reference, &reference_plain)?;
+        let err = rel(&reference, &got)?;
+        assert!(
+            effect > 0.05,
+            "LoRA wirkt zu schwach für den Test: {effect}"
+        );
+        assert!(err < 0.03, "GPU-LoRA weicht ab: {err} (Wirkung {effect})");
+        eprintln!("GPU-LoRA: Abweichung {err:.4}, Wirkung {effect:.4}");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

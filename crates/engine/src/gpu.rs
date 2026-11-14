@@ -63,6 +63,17 @@ pub fn available(dev: &Device) -> Option<usize> {
     })
 }
 
+/// Eingestellte Reserve in Bytes.
+pub fn reserve() -> usize {
+    RESERVE.load(Ordering::Relaxed)
+}
+
+/// Höchststände des Pools seit dem letzten Aufruf: (belegt, reserviert) in Bytes.
+/// Setzt sie danach zurück. „reserviert“ ist, was FluxForge dem Treiber abgenommen hat.
+pub fn take_peaks(dev: &Device) -> Option<(usize, usize)> {
+    imp::take_peaks(dev)
+}
+
 /// Bytes, die FluxForge gerade wirklich belegt (lebende Tensoren im Pool).
 pub fn used(dev: &Device) -> Option<usize> {
     imp::pool_usage(dev).map(|(u, _)| u)
@@ -139,6 +150,26 @@ mod imp {
         ))
     }
 
+    pub fn take_peaks(dev: &Device) -> Option<(usize, usize)> {
+        use sys::CUmemPool_attribute::{
+            CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH as RES, CU_MEMPOOL_ATTR_USED_MEM_HIGH as USED,
+        };
+        let pool = current_pool(dev)?;
+        let mut out = [0usize; 2];
+        for (i, attr) in [USED, RES].into_iter().enumerate() {
+            let mut v: u64 = 0;
+            // SAFETY: Höchststände sind cuuint64_t; Setzen auf 0 setzt sie zurück.
+            unsafe {
+                result::mem_pool::get_attribute(pool, attr, &mut v as *mut u64 as *mut _).ok()?;
+                let mut zero: u64 = 0;
+                let _ =
+                    result::mem_pool::set_attribute(pool, attr, &mut zero as *mut u64 as *mut _);
+            }
+            out[i] = v as usize;
+        }
+        Some((out[0], out[1]))
+    }
+
     pub fn release(dev: &Device) {
         let Device::Cuda(d) = dev else { return };
         if d.cuda_stream().synchronize().is_err() {
@@ -213,6 +244,10 @@ mod imp {
     }
 
     pub fn pool_usage(_dev: &Device) -> Option<(usize, usize)> {
+        None
+    }
+
+    pub fn take_peaks(_dev: &Device) -> Option<(usize, usize)> {
         None
     }
 

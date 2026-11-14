@@ -276,7 +276,14 @@ impl Linear {
         let apply = |xc: &Tensor| -> Result<Tensor> {
             let y = w.forward(xc)?;
             match &self.lora {
-                Some(a) => y + xc.matmul(&a.down_t)?.matmul(&a.up_t)?,
+                Some(a) => {
+                    let h = xc.matmul(&a.down_t)?;
+                    if crate::fused::addmm_inplace(&y, &h, &a.up_t)? {
+                        Ok(y)
+                    } else {
+                        y + h.matmul(&a.up_t)?
+                    }
+                }
                 None => Ok(y),
             }
         };

@@ -62,6 +62,13 @@ pub fn softmax_inplace(t: &Tensor) -> Result<bool> {
     imp::softmax_inplace(t)
 }
 
+/// `y += h · u` in-place per cuBLAS (beta = 1) – für LoRA: spart gegenüber
+/// `y + h.matmul(u)` zwei volle Durchgänge über die Ausgabe. y (M, N), h (M, R), u (R, N),
+/// bf16/f16, zusammenhängend. false = nicht anwendbar (dann normal rechnen).
+pub fn addmm_inplace(y: &Tensor, h: &Tensor, u: &Tensor) -> Result<bool> {
+    imp::addmm_inplace(y, h, u)
+}
+
 /// Flash-Attention für (BH, N, 128) f16, q vorskaliert. `None`, wenn nicht anwendbar.
 pub fn flash_attn(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Option<Tensor>> {
     imp::flash_attn(q, k, v)
@@ -70,13 +77,14 @@ pub fn flash_attn(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Option<Tensor>> 
 #[cfg(feature = "cuda")]
 mod imp {
     use candle_core::backend::BackendStorage;
+    use candle_core::cuda_backend::cudarc::cublas::{sys as blas_sys, Gemm, GemmConfig};
     use candle_core::cuda_backend::cudarc::driver::{sys, LaunchConfig, PushKernelArg};
     use candle_core::cuda_backend::{cudarc, CudaDevice, WrapErr};
     use candle_core::{
-        CpuStorage, CudaStorage, CustomOp3, DType, Device, InplaceOp1, Layout, Result, Shape,
-        Tensor,
+        CpuStorage, CudaStorage, CustomOp3, DType, Device, InplaceOp1, InplaceOp3, Layout, Result,
+        Shape, Tensor,
     };
-    use half::f16;
+    use half::{bf16, f16};
     use std::sync::OnceLock;
 
     const SRC: &str = include_str!("kernels/attention.cu");
@@ -168,6 +176,97 @@ mod imp {
             && supported(dev);
         if ok {
             t.inplace_op1(&SoftmaxInplace)?;
+        }
+        Ok(ok)
+    }
+
+    struct AddMm;
+
+    impl InplaceOp3 for AddMm {
+        fn name(&self) -> &'static str {
+            "ff-addmm"
+        }
+
+        fn cpu_fwd(
+            &self,
+            _: &mut CpuStorage,
+            _: &Layout,
+            _: &CpuStorage,
+            _: &Layout,
+            _: &CpuStorage,
+            _: &Layout,
+        ) -> Result<()> {
+            candle_core::bail!("ff-addmm nur auf CUDA")
+        }
+
+        fn cuda_fwd(
+            &self,
+            y: &mut CudaStorage,
+            yl: &Layout,
+            h: &CudaStorage,
+            hl: &Layout,
+            u: &CudaStorage,
+            ul: &Layout,
+        ) -> Result<()> {
+            let (m, n) = yl.shape().dims2()?;
+            let r = hl.shape().dims2()?.1;
+            let off = |l: &Layout| {
+                l.contiguous_offsets()
+                    .ok_or_else(|| candle_core::Error::Msg("addmm: nicht zusammenhängend".into()))
+            };
+            let ((y1, y2), (h1, h2), (u1, u2)) = (off(yl)?, off(hl)?, off(ul)?);
+            let blas = y.device().cublas_handle();
+            // Zeilenweise y (M×N) += h (M×R) · u (R×N)  ⇔  spaltenweise yᵀ += uᵀ · hᵀ.
+            macro_rules! run {
+                ($t:ty) => {{
+                    let one = <$t>::ONE;
+                    let cfg = GemmConfig {
+                        transa: blas_sys::cublasOperation_t::CUBLAS_OP_N,
+                        transb: blas_sys::cublasOperation_t::CUBLAS_OP_N,
+                        m: n as i32,
+                        n: m as i32,
+                        k: r as i32,
+                        alpha: one,
+                        lda: n as i32,
+                        ldb: r as i32,
+                        beta: one,
+                        ldc: n as i32,
+                    };
+                    let hs = h.as_cuda_slice::<$t>()?.slice(h1..h2);
+                    let us = u.as_cuda_slice::<$t>()?.slice(u1..u2);
+                    let mut ys = y.as_cuda_slice_mut::<$t>()?.slice_mut(y1..y2);
+                    unsafe { blas.gemm(cfg, &us, &hs, &mut ys) }.w()?;
+                }};
+            }
+            if hl.dims() != [m, r] || ul.dims() != [r, n] {
+                candle_core::bail!("addmm: Formen passen nicht")
+            }
+            match y.dtype() {
+                DType::BF16 => run!(bf16),
+                DType::F16 => run!(f16),
+                dt => candle_core::bail!("addmm: dtype {dt:?}"),
+            }
+            Ok(())
+        }
+    }
+
+    pub fn addmm_inplace(y: &Tensor, h: &Tensor, u: &Tensor) -> Result<bool> {
+        if !y.device().is_cuda() {
+            return Ok(false);
+        }
+        let dt = y.dtype();
+        let ok = matches!(dt, DType::BF16 | DType::F16)
+            && h.dtype() == dt
+            && u.dtype() == dt
+            && y.rank() == 2
+            && h.rank() == 2
+            && u.rank() == 2
+            && h.dim(0)? == y.dim(0)?
+            && u.dim(1)? == y.dim(1)?
+            && h.dim(1)? == u.dim(0)?
+            && [y, h, u].iter().all(|t| t.is_contiguous());
+        if ok {
+            y.inplace_op3(h, u, &AddMm)?;
         }
         Ok(ok)
     }
@@ -268,6 +367,10 @@ mod imp {
     use candle_core::{Result, Tensor};
 
     pub fn softmax_inplace(_t: &Tensor) -> Result<bool> {
+        Ok(false)
+    }
+
+    pub fn addmm_inplace(_y: &Tensor, _h: &Tensor, _u: &Tensor) -> Result<bool> {
         Ok(false)
     }
 
