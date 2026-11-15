@@ -22,8 +22,14 @@ const MAX_SPLIT: usize = 8;
 /// (im2col-Puffer der 256-Kanal-Faltung beim letzten Hochskalieren, GroupNorm in f32).
 /// Abgeglichen mit Messungen auf der RTX 3060 (1 MP am Stück: Fehler bei 5,3 GB frei).
 const BYTES_PER_PX: usize = 64 * 128 * 44;
-/// Verschnitt im Speicherpool und Kleinkram (Latent, Ausgabe, cuBLAS).
-const MARGIN: usize = 160 << 20;
+/// Fester Anteil für Kleinkram (Latent, Ausgabe, cuBLAS).
+const MARGIN: usize = 256 << 20;
+/// Verschnitt im Speicherpool: die großen im2col-Puffer passen selten in zuvor
+/// freigegebene Blöcke (gemessen bis ~0,45 GB bei 72×72-Kacheln), daher ein Achtel extra.
+const FRAG_DIV: usize = 8;
+/// Größte Kachel in Latent-Pixeln: darüber werden die im2col-Puffer so groß (≥ 2 GB),
+/// dass der Pool stark zerstückelt und der Versuch trotz Platz scheitert.
+const MAX_TILE_PX: usize = 80 * 80;
 /// Fixkosten einer Kachel in Latent-Pixeln (Aufruf, Kopie, Überblendung).
 const TILE_OVERHEAD_PX: usize = 256;
 /// So viele Latent-Pixel dekodiert die VAE in der Zeit, in der 1 MB FLUX in den
@@ -44,20 +50,20 @@ pub struct Plan {
 }
 
 impl Plan {
-    fn new(lh: usize, lw: usize, rows: usize, cols: usize, dt: DType) -> Self {
+    fn new(lh: usize, lw: usize, rows: usize, cols: usize, dt: DType, scale: f64) -> Self {
         let (tile_h, tile_w) = (tile_len(lh, rows), tile_len(lw, cols));
         Self {
             rows,
             cols,
             tile_h,
             tile_w,
-            need: need(tile_h, tile_w, dt),
+            need: (need(tile_h, tile_w, dt) as f64 * scale.max(1.0)) as usize,
         }
     }
 
     /// Am Stück dekodieren.
     pub fn whole(lh: usize, lw: usize, dt: DType) -> Self {
-        Self::new(lh, lw, 1, 1, dt)
+        Self::new(lh, lw, 1, 1, dt, 1.0)
     }
 
     pub fn tiles(&self) -> usize {
@@ -88,10 +94,11 @@ impl Plan {
 }
 
 /// Spitzenbedarf einer Kachel `th` × `tw` (Latent-Pixel): Faltungen in voller Auflösung
-/// plus Attention-Matrix im Mittelblock.
+/// samt Verschnitt im Pool plus Attention-Matrix im Mittelblock.
 pub fn need(th: usize, tw: usize, dt: DType) -> usize {
     let px = th * tw;
-    px * BYTES_PER_PX + px * px * dt.size_in_bytes() * 3 + MARGIN
+    let conv = px * BYTES_PER_PX;
+    conv + conv / FRAG_DIV + px * px * dt.size_in_bytes() * 3 + MARGIN
 }
 
 /// Kachellänge, damit `n` Kacheln mit [`OVERLAP`] die Länge `d` genau abdecken.
@@ -103,8 +110,9 @@ fn tile_len(d: usize, n: usize) -> usize {
     }
 }
 
-/// Alle sinnvollen Aufteilungen (am Stück zuerst).
-pub fn plans(lh: usize, lw: usize, dt: DType) -> Vec<Plan> {
+/// Alle sinnvollen Aufteilungen (am Stück zuerst, falls nicht zu groß). `scale` ≥ 1
+/// vergrößert die Schätzung (lernt aus Speicherfehlern dieser Sitzung).
+pub fn plans(lh: usize, lw: usize, dt: DType, scale: f64) -> Vec<Plan> {
     let splits = |d: usize| -> Vec<usize> {
         (1..=MAX_SPLIT)
             .filter(|&n| n == 1 || (tile_len(d, n) >= MIN_TILE && tile_len(d, n) < d))
@@ -114,8 +122,16 @@ pub fn plans(lh: usize, lw: usize, dt: DType) -> Vec<Plan> {
     let mut v = Vec::with_capacity(rs.len() * cs.len());
     for &r in &rs {
         for &c in &cs {
-            v.push(Plan::new(lh, lw, r, c, dt));
+            let p = Plan::new(lh, lw, r, c, dt, scale);
+            if p.tile_h * p.tile_w <= MAX_TILE_PX {
+                v.push(p);
+            }
         }
+    }
+    if v.is_empty() {
+        // Nur bei extremen Seitenverhältnissen: dann eben die kleinste Kachel.
+        let (r, c) = (*rs.last().unwrap_or(&1), *cs.last().unwrap_or(&1));
+        v.push(Plan::new(lh, lw, r, c, dt, scale));
     }
     v
 }
@@ -123,8 +139,15 @@ pub fn plans(lh: usize, lw: usize, dt: DType) -> Vec<Plan> {
 /// Schnellste Aufteilung bei `avail` Bytes Platz, wenn bis zu `lendable` Bytes von FLUX
 /// kurz ausgelagert werden dürfen. Liefert den Plan und wie viel dafür auszulagern ist
 /// (0 = passt so). Passt nichts, die sparsamste Aufteilung mit so viel Platz wie möglich.
-pub fn choose(lh: usize, lw: usize, dt: DType, avail: usize, lendable: usize) -> (Plan, usize) {
-    let all = plans(lh, lw, dt);
+pub fn choose(
+    lh: usize,
+    lw: usize,
+    dt: DType,
+    scale: f64,
+    avail: usize,
+    lendable: usize,
+) -> (Plan, usize) {
+    let all = plans(lh, lw, dt, scale);
     let best = all
         .iter()
         .filter(|p| p.need <= avail.saturating_add(lendable))
@@ -139,18 +162,19 @@ pub fn choose(lh: usize, lw: usize, dt: DType, avail: usize, lendable: usize) ->
 }
 
 /// Aufteilung für jetzt, ohne FLUX auszulagern (Vorschau, CPU).
-pub fn plan_now(dev: &Device, lh: usize, lw: usize, dt: DType) -> Plan {
+pub fn plan_now(dev: &Device, lh: usize, lw: usize, dt: DType, scale: f64) -> Plan {
     match gpu::available(dev) {
-        Some(avail) => choose(lh, lw, dt, avail, 0).0,
+        Some(avail) => choose(lh, lw, dt, scale, avail, 0).0,
         None => Plan::whole(lh, lw, dt),
     }
 }
 
 /// Nach einem Speicherfehler: schnellste Aufteilung mit höchstens 2/3 des Bedarfs.
 fn smaller(p: &Plan, lh: usize, lw: usize, dt: DType) -> Option<Plan> {
-    plans(lh, lw, dt)
+    let limit = need(p.tile_h, p.tile_w, dt) / 3 * 2;
+    plans(lh, lw, dt, 1.0)
         .into_iter()
-        .filter(|q| q.need <= p.need / 3 * 2)
+        .filter(|q| q.need <= limit)
         .min_by_key(|q| (q.work(), q.need))
 }
 
@@ -214,7 +238,7 @@ mod tests {
     #[test]
     fn whole_image_when_room() {
         // 512² (Latent 64²) mit viel Platz: am Stück.
-        let (p, lend) = choose(64, 64, DType::BF16, 8 << 30, 0);
+        let (p, lend) = choose(64, 64, DType::BF16, 1.0, 8 << 30, 0);
         assert_eq!((p.tiles(), lend), (1, 0));
     }
 
@@ -222,25 +246,39 @@ mod tests {
     fn one_megapixel_on_full_card() {
         // 1024² (Latent 128²) mit ~1 GB Platz, wie zwischen Bildern auf der 3060:
         // statt 16 kleiner Kacheln lieber kurz ~1 GB FLUX auslagern und 2×2 rechnen.
-        let (p, lend) = choose(128, 128, DType::BF16, 1000 * MB, MAX_LEND);
+        let (p, lend) = choose(128, 128, DType::BF16, 1.0, 1000 * MB, MAX_LEND);
         assert_eq!((p.rows, p.cols, p.tile_h), (2, 2, 72));
-        assert!(lend > 0 && lend <= 1200 * MB, "{lend}");
+        assert!(lend > 0 && lend <= 1600 * MB, "{lend}");
         assert!(p.need <= 1000 * MB + lend);
         // Ohne Auslagern: passt in 1 GB.
-        let (q, lend) = choose(128, 128, DType::BF16, 1000 * MB, 0);
+        let (q, lend) = choose(128, 128, DType::BF16, 1.0, 1000 * MB, 0);
         assert_eq!(lend, 0);
         assert!(q.need <= 1000 * MB && q.tiles() > 4, "{q:?}");
-        // Nach großem Batch (FLUX teils im RAM, ~5 GB frei): ohne Auslagern, wenige Kacheln.
-        let (r, lend) = choose(128, 128, DType::BF16, 5300 * MB, MAX_LEND);
-        assert_eq!(lend, 0);
-        assert!(r.tiles() <= 2, "{r:?}");
+        // Nach großem Batch (FLUX teils im RAM, ~5 GB frei): ohne Auslagern 2×2 – größere
+        // Kacheln (1×2 à 128×72) scheiterten auf der 3060 trotz Platz am Verschnitt.
+        let (r, lend) = choose(128, 128, DType::BF16, 1.0, 5300 * MB, MAX_LEND);
+        assert_eq!((r.rows, r.cols, lend), (2, 2, 0), "{r:?}");
+        assert!(plans(128, 128, DType::BF16, 1.0)
+            .iter()
+            .all(|p| p.tile_h * p.tile_w <= MAX_TILE_PX));
+    }
+
+    #[test]
+    fn learned_scale_makes_plans_safer() {
+        let (a, lend_a) = choose(128, 128, DType::BF16, 1.0, 1000 * MB, MAX_LEND);
+        let (b, lend_b) = choose(128, 128, DType::BF16, 1.5, 1000 * MB, MAX_LEND);
+        assert!(b.need > a.need || lend_b > lend_a || b.tiles() > a.tiles());
+        assert!(b.need <= 1000 * MB + lend_b);
+        // Skalierung ändert die Rückfallstufe nicht.
+        let big = plans(128, 128, DType::BF16, 2.0)[0];
+        assert!(smaller(&big, 128, 128, DType::BF16).is_some());
     }
 
     #[test]
     fn falls_back_to_smallest_plan() {
-        let (p, lend) = choose(128, 128, DType::BF16, 0, 64 * MB);
+        let (p, lend) = choose(128, 128, DType::BF16, 1.0, 0, 64 * MB);
         assert_eq!(lend, 64 * MB);
-        let min = plans(128, 128, DType::BF16)
+        let min = plans(128, 128, DType::BF16, 1.0)
             .iter()
             .map(|p| p.need)
             .min()
@@ -253,9 +291,9 @@ mod tests {
     #[test]
     fn small_and_odd_sizes() {
         // Sehr kleines Latent: nur am Stück möglich.
-        assert_eq!(plans(20, 20, DType::BF16).len(), 1);
+        assert_eq!(plans(20, 20, DType::BF16, 1.0).len(), 1);
         // Hochformat 832×1216 (Latent 104×152).
-        for p in plans(104, 152, DType::BF16) {
+        for p in plans(104, 152, DType::BF16, 1.0) {
             assert!(p.tile_h <= 104 && p.tile_w <= 152);
             assert!(p.rows == 1 || p.tile_h >= MIN_TILE);
         }

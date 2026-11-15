@@ -148,6 +148,8 @@ pub struct Engine {
     cond_cache: HashMap<String, Conditioning>,
     /// Bild-zu-Text-Modell (Gewichte im Arbeitsspeicher, zum Rechnen auf der GPU).
     caption: Option<caption::Captioner>,
+    /// Aufschlag auf die VAE-Schätzung (≥ 1), wächst nach Speicherfehlern der VAE.
+    vae_scale: f64,
 }
 
 impl Engine {
@@ -174,6 +176,7 @@ impl Engine {
             vae: None,
             cond_cache: HashMap::new(),
             caption: None,
+            vae_scale: 1.0,
         })
     }
 
@@ -875,7 +878,9 @@ impl Engine {
         let want = if avail < need {
             cur + (need - avail)
         } else if cur > 0 && avail > need + REBALANCE_SLACK {
-            cur.saturating_sub(avail - need - REBALANCE_SLACK / 2)
+            // Zurückgeholte Schichten belegen im Pool ~7 % mehr als ihre Gewichte
+            // (Rundung je Tensor, gemessen 5,2 GB → 5,5 GB).
+            cur.saturating_sub((avail - need - REBALANCE_SLACK / 2) / 15 * 14)
         } else {
             return Ok(());
         };
@@ -1100,7 +1105,7 @@ impl Engine {
                 first
                     .and_then(|d| match preview_mode {
                         PreviewMethod::FullVae => vae.and_then(|(v, vd, vdt)| {
-                            let plan = vae::plan_now(vd, lh, lw, vdt);
+                            let plan = vae::plan_now(vd, lh, lw, vdt, self.vae_scale);
                             vae::decode(v, vd, vdt, &d, plan)
                                 .and_then(|(i, _)| preview::decoded_to_images(&i))
                                 .ok()
@@ -1194,7 +1199,7 @@ impl Engine {
                     .as_ref()
                     .map(|m| (m.weight_bytes() - m.offloaded_bytes()).min(vae::MAX_LEND))
                     .unwrap_or(0);
-                let (plan, lend) = vae::choose(lh, lw, vdt, avail, lendable);
+                let (plan, lend) = vae::choose(lh, lw, vdt, self.vae_scale, avail, lendable);
                 if let (Some(m), true) = (flux, lend > 0) {
                     let t = Instant::now();
                     let cur = m.offloaded_bytes();
@@ -1245,6 +1250,11 @@ impl Engine {
             }
         }
         let (images, used) = decoded?;
+        if used != plan {
+            // Schätzung war zu knapp: für diese Sitzung vorsichtiger planen.
+            self.vae_scale = (self.vae_scale * 1.2).min(2.0);
+            log::info!("VAE-Schätzung ab jetzt ×{:.2}", self.vae_scale);
+        }
         log::info!(
             "VAE {} in {secs:.1} s für {b} Bild(er), geschätzt {} MB{}",
             used.describe(),
