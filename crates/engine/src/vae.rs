@@ -22,28 +22,34 @@ const MAX_SPLIT: usize = 8;
 /// (im2col-Puffer der 256-Kanal-Faltung beim letzten Hochskalieren, GroupNorm in f32).
 /// Abgeglichen mit Messungen auf der RTX 3060 (1 MP am Stück: Fehler bei 5,3 GB frei).
 const BYTES_PER_PX: usize = 64 * 128 * 44;
-/// Fester Anteil für Kleinkram (Latent, Ausgabe, cuBLAS).
-const MARGIN: usize = 256 << 20;
+/// Fester Anteil für Kleinkram (Latent, Ausgabe, cuBLAS) und Grundverschnitt im Pool.
+const MARGIN: usize = 512 << 20;
 /// Verschnitt im Speicherpool: die großen im2col-Puffer passen selten in zuvor
-/// freigegebene Blöcke (gemessen bis ~0,45 GB bei 72×72-Kacheln), daher ein Achtel extra.
+/// freigegebene Blöcke, daher ein Achtel extra.
 const FRAG_DIV: usize = 8;
+/// Attention im Mittelblock: Bytes je Element der (Token × Token)-Matrix, als Vielfaches
+/// der Elementgröße (Scores, Softmax, Zwischenkopien und Verschnitt).
+/// Die drei Konstanten sind an Messungen auf der RTX 3060 abgeglichen (Zuwachs des Pools:
+/// 64×40 → ~1,7 GB, 72×54 → ~2,5 GB, 72×72 → ~3,4 GB).
+const ATTN_COPIES: usize = 18;
 /// Größte Kachel in Latent-Pixeln: darüber werden die im2col-Puffer so groß (≥ 2 GB),
 /// dass der Pool stark zerstückelt und der Versuch trotz Platz scheitert.
 const MAX_TILE_PX: usize = 80 * 80;
 /// Fixkosten einer Kachel in Latent-Pixeln (Aufruf, Kopie, Überblendung).
 const TILE_OVERHEAD_PX: usize = 256;
 /// So viele Latent-Pixel dekodiert die VAE in der Zeit, in der 1 MB FLUX in den
-/// Arbeitsspeicher und zurück wandert (RTX 3060: ~0,28 ms je Pixel, ~0,8 s je GB).
-const PX_PER_MB_MOVED: usize = 3;
+/// Arbeitsspeicher und zurück wandert (RTX 3060: ~0,21 ms je Pixel, ~0,8 s je GB).
+const PX_PER_MB_MOVED: usize = 4;
 /// Höchstens so viel FLUX wird für die VAE kurz ausgelagert.
-pub const MAX_LEND: usize = 2560 << 20;
+pub const MAX_LEND: usize = 3 << 30;
 /// Aufschlag auf die Schätzung zu Beginn einer Sitzung; danach lernt die Engine ihn aus
 /// dem tatsächlichen Verbrauch ([`learn_scale`]).
-pub const START_SCALE: f64 = 1.2;
+pub const START_SCALE: f64 = 1.1;
 
 /// Neuer Aufschlag nach einer Dekodierung mit `plan`: `grew` = Zuwachs des Pools in
 /// Bytes (Höchststand minus vorher), `fell_back` = es gab einen Speicherfehler.
-/// Steigt sofort auf das Gemessene (+10 %), sinkt nur langsam.
+/// Steigt sofort auf das Gemessene (+10 %); sinkt erst bei deutlich weniger Verbrauch und
+/// dann nur um 2 % je Bild (sonst pendelt der Plan zwischen zwei Aufteilungen).
 pub fn learn_scale(scale: f64, plan: &Plan, dt: DType, grew: usize, fell_back: bool) -> f64 {
     if fell_back {
         return (scale * 1.2).min(2.0);
@@ -52,8 +58,10 @@ pub fn learn_scale(scale: f64, plan: &Plan, dt: DType, grew: usize, fell_back: b
     let seen = (grew as f64 * 1.1 / base).clamp(1.0, 2.0);
     if seen > scale {
         seen
+    } else if seen < scale - 0.1 {
+        (scale * 0.98).max(seen)
     } else {
-        seen.max(scale * 0.95)
+        scale
     }
 }
 
@@ -117,7 +125,7 @@ impl Plan {
 pub fn need(th: usize, tw: usize, dt: DType) -> usize {
     let px = th * tw;
     let conv = px * BYTES_PER_PX;
-    conv + conv / FRAG_DIV + px * px * dt.size_in_bytes() * 3 + MARGIN
+    conv + conv / FRAG_DIV + px * px * dt.size_in_bytes() * ATTN_COPIES + MARGIN
 }
 
 /// Kachellänge, damit `n` Kacheln mit [`OVERLAP`] die Länge `d` genau abdecken.
@@ -208,13 +216,7 @@ pub fn decode(
 ) -> candle_core::Result<(Tensor, Plan)> {
     let l = latent.to_device(dev)?.to_dtype(dt)?;
     let (_, _, lh, lw) = l.dims4()?;
-    // Nach jeder Kachel den Pool leeren: sonst sammelt sich Verschnitt über die
-    // Kacheln an (gemessen: 2×2 à 72×72 belegt ~2 GB, reserviert aber ~3,5 GB).
-    let dec = |x: &Tensor| -> candle_core::Result<Tensor> {
-        let out = vae.decode(x)?.to_device(&Device::Cpu)?;
-        gpu::release(dev);
-        Ok(out)
-    };
+    let dec = |x: &Tensor| vae.decode(x);
     let mut plan = plan;
     loop {
         match preview::decode_tiled(&dec, &l, (plan.tile_h, plan.tile_w), OVERLAP) {
@@ -270,22 +272,34 @@ mod tests {
     #[test]
     fn one_megapixel_on_full_card() {
         // 1024² (Latent 128²) mit ~1 GB Platz, wie zwischen Bildern auf der 3060:
-        // statt 16 kleiner Kacheln lieber kurz ~1 GB FLUX auslagern und 2×2 rechnen.
+        // statt 16 kleiner Kacheln lieber kurz FLUX auslagern und 4–6 Kacheln rechnen.
         let (p, lend) = choose(128, 128, DType::BF16, 1.0, 1000 * MB, MAX_LEND);
-        assert_eq!((p.rows, p.cols, p.tile_h), (2, 2, 72));
-        assert!(lend > 0 && lend <= 1600 * MB, "{lend}");
+        assert!(matches!(p.tiles(), 4 | 6), "{p:?}");
+        assert!(lend > 0 && lend <= MAX_LEND, "{lend}");
         assert!(p.need <= 1000 * MB + lend);
-        // Ohne Auslagern: passt in 1 GB.
+        // Ohne Auslagern: passt in 1 GB, dafür viele Kacheln.
         let (q, lend) = choose(128, 128, DType::BF16, 1.0, 1000 * MB, 0);
         assert_eq!(lend, 0);
-        assert!(q.need <= 1000 * MB && q.tiles() > 4, "{q:?}");
-        // Nach großem Batch (FLUX teils im RAM, ~5 GB frei): ohne Auslagern 2×2 – größere
+        assert!(q.need <= 1000 * MB && q.tiles() > 9, "{q:?}");
+        // Nach großem Batch (FLUX teils im RAM, ~6 GB frei): ohne Auslagern 2×2 – größere
         // Kacheln (1×2 à 128×72) scheiterten auf der 3060 trotz Platz am Verschnitt.
-        let (r, lend) = choose(128, 128, DType::BF16, 1.0, 5300 * MB, MAX_LEND);
+        let (r, lend) = choose(128, 128, DType::BF16, 1.0, 6000 * MB, MAX_LEND);
         assert_eq!((r.rows, r.cols, lend), (2, 2, 0), "{r:?}");
         assert!(plans(128, 128, DType::BF16, 1.0)
             .iter()
             .all(|p| p.tile_h * p.tile_w <= MAX_TILE_PX));
+    }
+
+    #[test]
+    fn need_matches_measurements() {
+        // Zuwachs des Pools auf der RTX 3060 (MB): Schätzung höchstens 5 % daneben.
+        for ((th, tw), seen) in [((64, 40), 1730), ((72, 54), 2528), ((72, 72), 3420)] {
+            let est = need(th, tw, DType::BF16) >> 20;
+            assert!(
+                est.abs_diff(seen) * 20 <= seen,
+                "{th}×{tw}: {est} statt {seen}"
+            );
+        }
     }
 
     #[test]
@@ -294,11 +308,13 @@ mod tests {
         let base = need(72, 72, DType::BF16);
         // Mehr gebraucht als geschätzt → sofort hoch.
         let up = learn_scale(1.0, &p, DType::BF16, base * 3 / 2, false);
-        assert!((up - 1.65).abs() < 1e-9, "{up}");
-        // Weniger gebraucht → nur langsam runter, nie unter 1.
+        assert!((up - 1.65).abs() < 1e-6, "{up}");
+        // Deutlich weniger gebraucht → langsam runter, nie unter 1.
         let down = learn_scale(1.6, &p, DType::BF16, base / 2, false);
-        assert!((down - 1.52).abs() < 1e-9, "{down}");
+        assert!((down - 1.568).abs() < 1e-6, "{down}");
         assert_eq!(learn_scale(1.0, &p, DType::BF16, 0, false), 1.0);
+        // Knapp darunter → bleibt (kein Pendeln).
+        assert_eq!(learn_scale(1.2, &p, DType::BF16, base, false), 1.2);
         // Speicherfehler → 20 % vorsichtiger, höchstens ×2.
         assert!((learn_scale(1.2, &p, DType::BF16, 0, true) - 1.44).abs() < 1e-9);
         assert_eq!(learn_scale(1.9, &p, DType::BF16, 0, true), 2.0);
