@@ -1210,8 +1210,14 @@ impl Engine {
                     let now = gpu::available_fresh(&vdev).unwrap_or(usize::MAX);
                     let room = lendable.saturating_sub(m.offloaded_bytes() - cur);
                     if now < plan.need && room > 0 {
-                        m.rebalance(m.offloaded_bytes() + (plan.need - now).min(room))?;
+                        let more = (plan.need - now).min(room);
+                        m.rebalance(m.offloaded_bytes() + more)?;
                         gpu::release(&dev);
+                        log::info!(
+                            "VAE: nach dem Auslagern nur {} MB frisch frei – {} MB nachgeschoben",
+                            now >> 20,
+                            more >> 20
+                        );
                     }
                     log::info!(
                         "VAE: {} MB von FLUX kurz in den Arbeitsspeicher ({:.1} s) für {}",

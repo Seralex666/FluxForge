@@ -44,8 +44,9 @@ const PX_PER_MB_MOVED: usize = 3;
 /// Höchstens so viel FLUX wird für die VAE kurz ausgelagert.
 pub const MAX_LEND: usize = 3 << 30;
 /// Aufschlag auf die Schätzung zu Beginn einer Sitzung; danach lernt die Engine ihn aus
-/// dem tatsächlichen Verbrauch ([`learn_scale`]).
-pub const START_SCALE: f64 = 1.1;
+/// dem tatsächlichen Verbrauch ([`learn_scale`]). Der Verbrauch derselben Kachel streut
+/// je nach Zustand des Pools um ~20 % (72×72 auf der 3060: 3,4 bis über 4,1 GB).
+pub const START_SCALE: f64 = 1.2;
 
 /// Neuer Aufschlag nach einer Dekodierung mit `plan`: `grew` = Zuwachs des Pools in
 /// Bytes (Höchststand minus vorher), `fell_back` = es gab einen Speicherfehler.
