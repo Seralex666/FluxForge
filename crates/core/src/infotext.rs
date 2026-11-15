@@ -36,6 +36,10 @@ pub fn create(p: &GenerationParams, seed: u64, extra: &ExtraInfo) -> String {
         ("Seed".into(), seed.to_string()),
         ("Size".into(), format!("{}x{}", p.width, p.height)),
     ];
+    if p.uses_true_cfg() && p.cfg_end < 1.0 {
+        // Eigenes Feld (Forge kennt es nicht und ignoriert es beim Einlesen).
+        fields.insert(4, ("CFG end".into(), trim_float(p.cfg_end)));
+    }
     if let Some(h) = &extra.model_hash {
         fields.push(("Model hash".into(), h.clone()));
     }
@@ -129,6 +133,7 @@ pub fn parse(text: &str, base: &GenerationParams) -> GenerationParams {
                     p.scheduler = SchedulerKind::from_label(&v).unwrap_or(p.scheduler)
                 }
                 "CFG scale" => p.cfg_scale = v.parse().unwrap_or(p.cfg_scale),
+                "CFG end" => p.cfg_end = v.parse().unwrap_or(p.cfg_end),
                 "Distilled CFG Scale" => {
                     p.distilled_cfg_scale = v.parse().unwrap_or(p.distilled_cfg_scale)
                 }
@@ -238,6 +243,22 @@ mod tests {
         assert_eq!(q.scheduler, SchedulerKind::Beta);
         assert_eq!(q.shift, ShiftMode::Manual(2.5));
         assert_eq!((q.width, q.height), (896, 1152));
+        assert!(!t.contains("CFG end"), "bei CFG 1 kein CFG-end-Feld");
+    }
+
+    #[test]
+    fn cfg_end_roundtrip() {
+        let p = GenerationParams {
+            prompt: "a dog".into(),
+            negative_prompt: "tongue".into(),
+            cfg_scale: 2.0,
+            cfg_end: 0.4,
+            ..Default::default()
+        };
+        let t = create(&p, 1, &ExtraInfo::default());
+        assert!(t.contains("CFG scale: 2, CFG end: 0.4"), "{t}");
+        let q = parse(&t, &GenerationParams::default());
+        assert_eq!((q.cfg_scale, q.cfg_end), (2.0, 0.4));
     }
 
     #[test]

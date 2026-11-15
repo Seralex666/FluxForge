@@ -43,7 +43,18 @@ Zu hoch → übersättigt, „Plastik“-Haut.";
 
 pub const CFG: &str = "Echte CFG (zweiter Durchlauf mit Negativ-Prompt).\n\
 1 = aus (Forge-Standard für FLUX, doppelt so schnell).\n\
->1 nur wenn der Negativ-Prompt wirken soll: dann 1,5–3 und Distilled CFG auf ~1–2 senken.";
+Schon 1,1 schaltet den zweiten Durchlauf ein: jeder Schritt dauert dann doppelt so lange,\n\
+der Negativ-Prompt wirkt bei 1,1 aber kaum.\n\
+>1 nur wenn der Negativ-Prompt wirken soll: dann 1,5–3 und Distilled CFG auf ~1–2 senken.\n\
+Im Negativ-Prompt keine Verneinung schreiben: „tongue“ statt „no tongue“.";
+
+pub const CFG_END: &str =
+    "Bis zu welchem Anteil der Schritte die echte CFG (Negativ-Prompt) läuft.\n\
+Danach rechnet jeder Schritt nur noch einmal.\n\
+100 % = wie Forge (alle Schritte doppelt).\n\
+40–60 % = spart viel Zeit: Der Negativ-Prompt wirkt vor allem früh, wenn Form und\n\
+Bildaufbau entstehen; die späten Schritte verfeinern nur noch Details.\n\
+Beispiel 20 Schritte, 40 %: 8 Schritte doppelt → 28 statt 40 Modellaufrufe.";
 
 pub const SEED: &str = "Startwert des Rauschens. -1 = zufällig.\n\
 Jedes weitere Bild eines Auftrags bekommt Seed + 1, + 2, …\n\

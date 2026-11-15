@@ -259,6 +259,13 @@ impl Engine {
             p.scheduler.label(),
             sigmas
         );
+        if p.uses_true_cfg() {
+            let k = p.cfg_steps();
+            emit(Event::Status(format!(
+                "Echte CFG {} in {k} von {} Schritten: diese Schritte rechnen doppelt (Negativ-Prompt)",
+                p.cfg_scale, p.steps
+            )));
+        }
 
         let mut produced = 0;
         let mut interrupted = false;
@@ -780,12 +787,14 @@ impl Engine {
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.perf.cache_dir.clone().unwrap_or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|e| e.parent().map(|p| p.join("cache")))
-                .unwrap_or_else(|| std::env::temp_dir().join("fluxforge-cache"))
-        })
+        // Standard: `cache` im Programmordner (bei einem Quellcode-Checkout neben
+        // Cargo.toml, nicht im Build-Ordner – `cargo clean` soll ihn nicht löschen).
+        let dir = self
+            .perf
+            .cache_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("cache"));
+        fluxforge_core::config::resolve(&dir)
     }
 
     fn ensure_vae(&mut self, emit: &mut dyn FnMut(Event)) -> Result<()> {
@@ -841,6 +850,12 @@ impl Engine {
         let img_ids = ids.to_dtype(in_dt)?;
         let guidance = Tensor::full(p.distilled_cfg_scale, b, dev)?.to_dtype(in_dt)?;
         let cfg = p.cfg_scale as f64;
+        // Echte CFG nur in den ersten `cfg_steps` Schritten: σ fällt monoton, also
+        // reicht ein Schwellwert (der σ des letzten Schritts mit CFG).
+        let cfg_sigma_min = match p.cfg_steps() {
+            0 => f64::INFINITY,
+            k => sigmas.get(k - 1).copied().unwrap_or(0.0) * (1.0 - 1e-6),
+        };
 
         let mut denoise = |x: &Tensor, sigma: f64| -> candle_core::Result<Tensor> {
             let packed = pack(x)?.to_dtype(in_dt)?;
@@ -849,7 +864,8 @@ impl Engine {
                 .model
                 .forward(&packed, &img_ids, &txt, &txt_ids, &t, &vec, &guidance)?
                 .to_dtype(DType::F32)?;
-            if let Some((ntxt, ntxt_ids, nvec)) = &neg_in {
+            if let Some((ntxt, ntxt_ids, nvec)) = neg_in.as_ref().filter(|_| sigma >= cfg_sigma_min)
+            {
                 let vn = flux
                     .model
                     .forward(&packed, &img_ids, ntxt, ntxt_ids, &t, nvec, &guidance)?

@@ -193,12 +193,26 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// Standard-Speicherort: neben der EXE (`fluxforge.toml`), sonst Benutzer-Config-Ordner.
+    /// Standard-Speicherort: `fluxforge.toml` im Programmordner ([`app_home`]),
+    /// sonst Benutzer-Config-Ordner.
     pub fn default_path() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let p = dir.join("fluxforge.toml");
-                if p.exists() || is_writable(dir) {
+                let home = home_for_exe_dir(dir);
+                let p = home.join("fluxforge.toml");
+                if home != dir && !p.exists() {
+                    // Früher lag die Datei im Build-Ordner: einmalig herüberkopieren
+                    // (das Original bleibt liegen).
+                    let old = dir.join("fluxforge.toml");
+                    if old.exists() && std::fs::copy(&old, &p).is_ok() {
+                        log::info!(
+                            "Einstellungen von {} nach {} übernommen",
+                            old.display(),
+                            p.display()
+                        );
+                    }
+                }
+                if p.exists() || is_writable(&home) {
                     return p;
                 }
             }
@@ -300,6 +314,41 @@ fn is_model(name: &str) -> bool {
     name.ends_with(".safetensors") || name.ends_with(".gguf") || name.ends_with(".sft")
 }
 
+/// Programmordner für Einstellungen, Cache und relative Pfade (z. B. `outputs`):
+/// der Ordner der EXE – außer sie liegt im Build-Ordner eines Quellcode-Checkouts
+/// (`<projekt>/target/release`), dann `<projekt>`. Sonst würden Einstellungen, Cache
+/// und Bilder beim Aufräumen des Build-Ordners (`cargo clean`) mit gelöscht.
+pub fn app_home() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(home_for_exe_dir))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Relativen Pfad (z. B. `outputs`) gegen den Programmordner auflösen statt gegen
+/// das Arbeitsverzeichnis, das beim Start per Doppelklick zufällig ist.
+pub fn resolve(path: &Path) -> PathBuf {
+    if path.is_relative() {
+        app_home().join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn home_for_exe_dir(dir: &Path) -> PathBuf {
+    // target/<profil> oder target/<ziel-triple>/<profil>
+    for target in dir.ancestors().skip(1).take(2) {
+        if target.file_name().is_some_and(|n| n == "target") {
+            if let Some(project) = target.parent() {
+                if project.join("Cargo.toml").is_file() {
+                    return project.to_path_buf();
+                }
+            }
+        }
+    }
+    dir.to_path_buf()
+}
+
 fn is_writable(dir: &Path) -> bool {
     let probe = dir.join(".fluxforge_write_test");
     let ok = std::fs::write(&probe, b"").is_ok();
@@ -329,6 +378,25 @@ pub fn walk(dir: &Path, depth: usize) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_skips_cargo_target_dir() {
+        let tmp = std::env::temp_dir().join(format!("ff-home-{}", std::process::id()));
+        let rel = tmp.join("target").join("release");
+        let cross = tmp
+            .join("target")
+            .join("x86_64-pc-windows-msvc")
+            .join("release");
+        std::fs::create_dir_all(&cross).unwrap();
+        std::fs::create_dir_all(&rel).unwrap();
+        // Ohne Cargo.toml: Ordner der EXE bleibt
+        assert_eq!(home_for_exe_dir(&rel), rel);
+        std::fs::write(tmp.join("Cargo.toml"), "").unwrap();
+        assert_eq!(home_for_exe_dir(&rel), tmp);
+        assert_eq!(home_for_exe_dir(&cross), tmp);
+        assert_eq!(home_for_exe_dir(&tmp), tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn toml_roundtrip() {

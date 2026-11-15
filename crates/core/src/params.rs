@@ -138,6 +138,10 @@ pub struct GenerationParams {
     pub distilled_cfg_scale: f32,
     /// Echte CFG. Forge-Standard für FLUX: 1,0 = aus (halbe Rechenzeit, Negativprompt ignoriert).
     pub cfg_scale: f32,
+    /// Anteil der Schritte (von vorn), in denen echte CFG läuft (0,05–1). Danach nur noch
+    /// ein Durchlauf pro Schritt. Der Negativ-Prompt wirkt vor allem früh (Komposition),
+    /// deshalb spart z. B. 0,4 rund 60 % der Mehrzeit bei ähnlichem Ergebnis.
+    pub cfg_end: f32,
     /// Seed; -1 = zufällig.
     pub seed: i64,
     /// Anzahl Durchläufe nacheinander („Batch count“). Forge: 1–100.
@@ -164,6 +168,7 @@ impl Default for GenerationParams {
             scheduler: SchedulerKind::Simple,
             distilled_cfg_scale: 3.5,
             cfg_scale: 1.0,
+            cfg_end: 1.0,
             seed: -1,
             batch_count: 1,
             batch_size: 1,
@@ -185,6 +190,7 @@ pub mod limits {
     pub const DCFG_MAX: f32 = 30.0;
     pub const CFG_MIN: f32 = 1.0;
     pub const CFG_MAX: f32 = 30.0;
+    pub const CFG_END_MIN: f32 = 0.05;
     pub const BATCH_COUNT_MAX: u32 = 100;
     pub const BATCH_SIZE_MAX: u32 = 8;
 }
@@ -203,6 +209,11 @@ impl GenerationParams {
         p.steps = p.steps.clamp(STEPS_MIN, STEPS_MAX);
         p.distilled_cfg_scale = p.distilled_cfg_scale.clamp(DCFG_MIN, DCFG_MAX);
         p.cfg_scale = p.cfg_scale.clamp(CFG_MIN, CFG_MAX);
+        p.cfg_end = if p.cfg_end.is_finite() {
+            p.cfg_end.clamp(CFG_END_MIN, 1.0)
+        } else {
+            1.0
+        };
         p.batch_count = p.batch_count.clamp(1, BATCH_COUNT_MAX);
         p.batch_size = p.batch_size.clamp(1, BATCH_SIZE_MAX);
         p.eta = p.eta.clamp(0.0, 1.0);
@@ -215,10 +226,27 @@ impl GenerationParams {
         (self.cfg_scale - 1.0).abs() > 1e-4
     }
 
+    /// Anzahl Schritte (von vorn) mit echter CFG, also mit zweitem Durchlauf.
+    pub fn cfg_steps(&self) -> usize {
+        if !self.uses_true_cfg() {
+            return 0;
+        }
+        let n = self.steps as usize;
+        let k = (n as f32 * self.cfg_end.clamp(limits::CFG_END_MIN, 1.0)).ceil() as usize;
+        k.clamp(1, n.max(1))
+    }
+
+    /// Rechenaufwand der ersten `step` Schritte in „Schritten ohne CFG“
+    /// (ein Schritt mit echter CFG zählt doppelt) – für Fortschritt und Restzeit.
+    pub fn step_cost(&self, step: usize) -> usize {
+        step + step.min(self.cfg_steps())
+    }
+
     /// Modellaufrufe für den ganzen Auftrag (für Fortschritt/ETA).
     pub fn total_model_evals(&self) -> usize {
-        let per_step = self.sampler.evals_per_step() * if self.uses_true_cfg() { 2 } else { 1 };
-        self.steps as usize * per_step * self.batch_count as usize
+        self.sampler.evals_per_step()
+            * self.step_cost(self.steps as usize)
+            * self.batch_count as usize
     }
 
     /// Anzahl Bild-Tokens im Transformer (Breite/16 × Höhe/16).
@@ -257,6 +285,27 @@ mod tests {
         assert_eq!(p.width, 1008);
         assert_eq!(p.height, 2048);
         assert_eq!(p.steps, 1);
+    }
+
+    #[test]
+    fn cfg_steps_follow_cfg_end() {
+        let mut p = GenerationParams {
+            steps: 20,
+            ..Default::default()
+        };
+        assert_eq!(p.cfg_steps(), 0); // CFG 1 = kein zweiter Durchlauf
+        assert_eq!(p.total_model_evals(), 20);
+        p.cfg_scale = 1.1;
+        assert_eq!(p.cfg_steps(), 20);
+        assert_eq!(p.total_model_evals(), 40);
+        p.cfg_end = 0.4;
+        assert_eq!(p.cfg_steps(), 8);
+        assert_eq!(p.total_model_evals(), 28);
+        assert_eq!(p.step_cost(5), 10);
+        assert_eq!(p.step_cost(12), 20);
+        p.cfg_end = 0.0; // wird beim Bereinigen auf das Minimum gehoben
+        assert_eq!(p.sanitized().cfg_end, limits::CFG_END_MIN);
+        assert_eq!(p.cfg_steps(), 1);
     }
 
     #[test]

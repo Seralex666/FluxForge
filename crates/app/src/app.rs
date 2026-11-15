@@ -249,7 +249,7 @@ impl App {
                         time: chrono::Local::now(),
                     };
                     let target = filename::target_path(
-                        &self.cfg.output.out_dir,
+                        &fluxforge_core::config::resolve(&self.cfg.output.out_dir),
                         &self.cfg.output.dir_pattern,
                         &self.cfg.output.file_pattern,
                         self.cfg.output.format.ext(),
@@ -404,7 +404,7 @@ impl App {
                     self.worker.send(Command::Unload);
                 }
                 if ui.button("📂 Ausgabe").clicked() {
-                    open_path(&self.cfg.output.out_dir);
+                    open_path(&fluxforge_core::config::resolve(&self.cfg.output.out_dir));
                 }
             });
         });
@@ -512,8 +512,40 @@ impl App {
                             egui::Slider::new(&mut p.cfg_scale, limits::CFG_MIN..=limits::CFG_MAX)
                                 .step_by(0.1)
                                 .fixed_decimals(1),
-                        );
+                        )
+                        .on_hover_text(help::CFG);
                         ui.end_row();
+
+                        if p.uses_true_cfg() {
+                            ui.label("CFG bis").on_hover_text(help::CFG_END);
+                            let mut pct = (p.cfg_end * 100.0).round() as u32;
+                            let min = (limits::CFG_END_MIN * 100.0) as u32;
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut pct, min..=100)
+                                        .step_by(5.0)
+                                        .suffix(" % der Schritte"),
+                                )
+                                .on_hover_text(help::CFG_END)
+                                .changed()
+                            {
+                                p.cfg_end = pct as f32 / 100.0;
+                            }
+                            ui.end_row();
+
+                            ui.label("");
+                            let (k, n) = (p.cfg_steps(), p.steps.max(1) as usize);
+                            ui.label(
+                                RichText::new(format!(
+                                    "⚠ {k} von {n} Schritten rechnen doppelt: +{:.0} % Zeit",
+                                    100.0 * k as f32 / n as f32
+                                ))
+                                .small()
+                                .color(ui.visuals().warn_fg_color),
+                            )
+                            .on_hover_text(help::CFG);
+                            ui.end_row();
+                        }
 
                         ui.label("Seed").on_hover_text(help::SEED);
                         ui.horizontal(|ui| {
@@ -714,7 +746,9 @@ impl App {
             let total_steps = (job.params.steps as usize).max(1);
             let runs = job.params.batch_count as usize;
             let run = self.progress.image / job.params.batch_size.max(1) as usize;
-            let frac = (run as f32 + self.progress.step as f32 / total_steps as f32) / runs as f32;
+            // Schritte mit echter CFG kosten doppelt – danach gewichten, sonst springt die Restzeit.
+            let cost = |s: usize| job.params.step_cost(s.min(total_steps)) as f32;
+            let frac = (run as f32 + cost(self.progress.step) / cost(total_steps)) / runs as f32;
             let elapsed = job.started.elapsed().as_secs_f32();
             let eta = if frac > 0.01 {
                 elapsed / frac - elapsed
@@ -851,7 +885,7 @@ impl App {
             time: chrono::Local::now(),
         };
         let target = filename::target_path(
-            &self.cfg.output.out_dir,
+            &fluxforge_core::config::resolve(&self.cfg.output.out_dir),
             &self.cfg.output.dir_pattern,
             &self.cfg.output.file_pattern,
             self.cfg.output.format.ext(),
@@ -1165,7 +1199,12 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Ausgabeordner:");
                     let mut s = o.out_dir.display().to_string();
-                    if ui.text_edit_singleline(&mut s).changed() {
+                    let full = fluxforge_core::config::resolve(&o.out_dir);
+                    if ui
+                        .text_edit_singleline(&mut s)
+                        .on_hover_text(format!("Relative Pfade gelten ab dem Programmordner:\n{}", full.display()))
+                        .changed()
+                    {
                         o.out_dir = PathBuf::from(s);
                     }
                     if ui.button("…").clicked() {
@@ -1239,7 +1278,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Cache-Ordner:");
                     let mut s = pf.cache_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-                    if ui.add(egui::TextEdit::singleline(&mut s).hint_text("Standard: cache neben fluxforge.exe")).changed() {
+                    if ui.add(egui::TextEdit::singleline(&mut s).hint_text(format!("Standard: {}", fluxforge_core::config::app_home().join("cache").display()))).changed() {
                         pf.cache_dir = (!s.trim().is_empty()).then(|| std::path::PathBuf::from(s.trim()));
                         apply_engine = true;
                     }
