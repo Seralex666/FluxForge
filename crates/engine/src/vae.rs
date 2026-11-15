@@ -35,11 +35,12 @@ const ATTN_COPIES: usize = 18;
 /// Größte Kachel in Latent-Pixeln: darüber werden die im2col-Puffer so groß (≥ 2 GB),
 /// dass der Pool stark zerstückelt und der Versuch trotz Platz scheitert.
 const MAX_TILE_PX: usize = 80 * 80;
-/// Fixkosten einer Kachel in Latent-Pixeln (Aufruf, Kopie, Überblendung).
-const TILE_OVERHEAD_PX: usize = 256;
+/// Fixkosten einer Kachel in Latent-Pixeln (Aufruf, Kopie, Überblendung; gemessen
+/// ~0,08 s je Kachel bei ~0,2 ms je Pixel).
+const TILE_OVERHEAD_PX: usize = 400;
 /// So viele Latent-Pixel dekodiert die VAE in der Zeit, in der 1 MB FLUX in den
-/// Arbeitsspeicher und zurück wandert (RTX 3060: ~0,21 ms je Pixel, ~0,8 s je GB).
-const PX_PER_MB_MOVED: usize = 4;
+/// Arbeitsspeicher und zurück wandert (RTX 3060: ~0,2 ms je Pixel, ~0,7 s je GB).
+const PX_PER_MB_MOVED: usize = 3;
 /// Höchstens so viel FLUX wird für die VAE kurz ausgelagert.
 pub const MAX_LEND: usize = 3 << 30;
 /// Aufschlag auf die Schätzung zu Beginn einer Sitzung; danach lernt die Engine ihn aus
