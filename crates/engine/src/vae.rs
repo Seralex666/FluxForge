@@ -37,6 +37,25 @@ const TILE_OVERHEAD_PX: usize = 256;
 const PX_PER_MB_MOVED: usize = 3;
 /// Höchstens so viel FLUX wird für die VAE kurz ausgelagert.
 pub const MAX_LEND: usize = 2560 << 20;
+/// Aufschlag auf die Schätzung zu Beginn einer Sitzung; danach lernt die Engine ihn aus
+/// dem tatsächlichen Verbrauch ([`learn_scale`]).
+pub const START_SCALE: f64 = 1.2;
+
+/// Neuer Aufschlag nach einer Dekodierung mit `plan`: `grew` = Zuwachs des Pools in
+/// Bytes (Höchststand minus vorher), `fell_back` = es gab einen Speicherfehler.
+/// Steigt sofort auf das Gemessene (+10 %), sinkt nur langsam.
+pub fn learn_scale(scale: f64, plan: &Plan, dt: DType, grew: usize, fell_back: bool) -> f64 {
+    if fell_back {
+        return (scale * 1.2).min(2.0);
+    }
+    let base = need(plan.tile_h, plan.tile_w, dt) as f64;
+    let seen = (grew as f64 * 1.1 / base).clamp(1.0, 2.0);
+    if seen > scale {
+        seen
+    } else {
+        seen.max(scale * 0.95)
+    }
+}
 
 /// Aufteilung eines Latents (Höhe × Breite in Latent-Pixeln) in `rows` × `cols` Kacheln.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,7 +208,13 @@ pub fn decode(
 ) -> candle_core::Result<(Tensor, Plan)> {
     let l = latent.to_device(dev)?.to_dtype(dt)?;
     let (_, _, lh, lw) = l.dims4()?;
-    let dec = |x: &Tensor| vae.decode(x);
+    // Nach jeder Kachel den Pool leeren: sonst sammelt sich Verschnitt über die
+    // Kacheln an (gemessen: 2×2 à 72×72 belegt ~2 GB, reserviert aber ~3,5 GB).
+    let dec = |x: &Tensor| -> candle_core::Result<Tensor> {
+        let out = vae.decode(x)?.to_device(&Device::Cpu)?;
+        gpu::release(dev);
+        Ok(out)
+    };
     let mut plan = plan;
     loop {
         match preview::decode_tiled(&dec, &l, (plan.tile_h, plan.tile_w), OVERLAP) {
@@ -261,6 +286,22 @@ mod tests {
         assert!(plans(128, 128, DType::BF16, 1.0)
             .iter()
             .all(|p| p.tile_h * p.tile_w <= MAX_TILE_PX));
+    }
+
+    #[test]
+    fn scale_follows_measurements() {
+        let p = Plan::new(128, 128, 2, 2, DType::BF16, 1.0);
+        let base = need(72, 72, DType::BF16);
+        // Mehr gebraucht als geschätzt → sofort hoch.
+        let up = learn_scale(1.0, &p, DType::BF16, base * 3 / 2, false);
+        assert!((up - 1.65).abs() < 1e-9, "{up}");
+        // Weniger gebraucht → nur langsam runter, nie unter 1.
+        let down = learn_scale(1.6, &p, DType::BF16, base / 2, false);
+        assert!((down - 1.52).abs() < 1e-9, "{down}");
+        assert_eq!(learn_scale(1.0, &p, DType::BF16, 0, false), 1.0);
+        // Speicherfehler → 20 % vorsichtiger, höchstens ×2.
+        assert!((learn_scale(1.2, &p, DType::BF16, 0, true) - 1.44).abs() < 1e-9);
+        assert_eq!(learn_scale(1.9, &p, DType::BF16, 0, true), 2.0);
     }
 
     #[test]

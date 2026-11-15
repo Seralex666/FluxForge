@@ -79,6 +79,11 @@ pub fn used(dev: &Device) -> Option<usize> {
     imp::pool_usage(dev).map(|(u, _)| u)
 }
 
+/// Bytes, die der Pool dem Treiber gerade abgenommen hat (belegt + Verschnitt).
+pub fn reserved(dev: &Device) -> Option<usize> {
+    imp::pool_usage(dev).map(|(_, r)| r)
+}
+
 /// Kurztext für Status und Log, z. B.
 /// „VRAM: FluxForge 9,9 GB, Luft 0,8 GB · Karte frei 1,9 / 12,0 GB (Reserve 1,0 GB)“.
 pub fn describe(dev: &Device) -> Option<String> {

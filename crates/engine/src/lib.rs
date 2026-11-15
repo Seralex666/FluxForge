@@ -176,7 +176,7 @@ impl Engine {
             vae: None,
             cond_cache: HashMap::new(),
             caption: None,
-            vae_scale: 1.0,
+            vae_scale: vae::START_SCALE,
         })
     }
 
@@ -1218,6 +1218,7 @@ impl Engine {
         };
         let t = Instant::now();
         gpu::take_peaks(&dev);
+        let before = gpu::reserved(&vdev);
         let decoded = (|| -> Result<(Vec<RgbImage>, vae::Plan)> {
             let vae = &self.vae.as_ref().expect("geladen").1;
             let mut images = Vec::with_capacity(b);
@@ -1250,10 +1251,21 @@ impl Engine {
             }
         }
         let (images, used) = decoded?;
-        if used != plan {
-            // Schätzung war zu knapp: für diese Sitzung vorsichtiger planen.
-            self.vae_scale = (self.vae_scale * 1.2).min(2.0);
-            log::info!("VAE-Schätzung ab jetzt ×{:.2}", self.vae_scale);
+        // Schätzung am tatsächlichen Verbrauch nachstellen (vorsichtiger nach einem Rückfall).
+        let grew = match (before, peaks) {
+            (Some(b), Some((_, hi))) => Some(hi.saturating_sub(b)),
+            _ => None,
+        };
+        if let Some(grew) = grew {
+            let old = self.vae_scale;
+            self.vae_scale = vae::learn_scale(old, &used, vdt, grew, used != plan);
+            log::info!(
+                "VAE-Pool +{} MB (Schätzung ohne Aufschlag {} MB) → Aufschlag ×{:.2} → ×{:.2}",
+                grew >> 20,
+                vae::need(used.tile_h, used.tile_w, vdt) >> 20,
+                old,
+                self.vae_scale
+            );
         }
         log::info!(
             "VAE {} in {secs:.1} s für {b} Bild(er), geschätzt {} MB{}",
