@@ -58,34 +58,38 @@ mod tests {
     }
 }
 
+/// Startpositionen der Kacheln entlang einer Achse der Länge `n` (Latent-Pixel):
+/// Schrittweite `tile - overlap`, die letzte Kachel endet bündig am Rand.
+pub fn tile_starts(n: usize, tile: usize, overlap: usize) -> Vec<usize> {
+    if n <= tile {
+        return vec![0];
+    }
+    let step = tile.saturating_sub(overlap).max(1);
+    let mut v: Vec<usize> = (0..)
+        .map(|i| i * step)
+        .take_while(|&s| s + tile < n)
+        .collect();
+    v.push(n - tile);
+    v
+}
+
 /// VAE-Dekodierung in überlappenden Kacheln mit weicher Überblendung.
-/// Braucht nur einen Bruchteil des VRAM (bei 1 MP ~0,4 statt ~2 GB) – für Karten,
+/// Braucht nur einen Bruchteil des VRAM (bei 1 MP ~0,8 statt ~6 GB) – für Karten,
 /// auf denen FLUX den Speicher fast füllt. Ergebnis: f32 auf der CPU, Wertebereich wie `decode`.
-/// `tile`/`overlap` in Latent-Pixeln (×8 = Bildpixel).
+/// `tile` = (Höhe, Breite) und `overlap` in Latent-Pixeln (×8 = Bildpixel).
 pub fn decode_tiled(
     decode: &dyn Fn(&Tensor) -> Result<Tensor>,
     latent: &Tensor,
-    tile: usize,
+    tile: (usize, usize),
     overlap: usize,
 ) -> Result<Tensor> {
     let (b, _, h, w) = latent.dims4()?;
-    if h <= tile && w <= tile {
+    let (tile_h, tile_w) = tile;
+    if h <= tile_h && w <= tile_w {
         return decode(latent)?
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32);
     }
-    let starts = |n: usize| -> Vec<usize> {
-        if n <= tile {
-            return vec![0];
-        }
-        let step = tile - overlap;
-        let mut v: Vec<usize> = (0..)
-            .map(|i| i * step)
-            .take_while(|&s| s + tile < n)
-            .collect();
-        v.push(n - tile);
-        v
-    };
     let (oh, ow) = (h * 8, w * 8);
     let mut acc = vec![0f32; b * 3 * oh * ow];
     let mut wsum = vec![0f32; oh * ow];
@@ -105,10 +109,13 @@ pub fn decode_tiled(
             })
             .collect()
     };
-    let (ys, xs) = (starts(h), starts(w));
+    let (ys, xs) = (
+        tile_starts(h, tile_h, overlap),
+        tile_starts(w, tile_w, overlap),
+    );
     for &y in &ys {
         for &x in &xs {
-            let (th, tw) = (tile.min(h), tile.min(w));
+            let (th, tw) = (tile_h.min(h), tile_w.min(w));
             let part = latent.narrow(2, y, th)?.narrow(3, x, tw)?.contiguous()?;
             let img = decode(&part)?
                 .to_device(&Device::Cpu)?
@@ -153,9 +160,11 @@ mod tiled_tests {
         };
         let lat = Tensor::randn(0f32, 1.0, (1, 16, 40, 56), &Device::Cpu)?;
         let full = dec(&lat)?;
-        let tiled = decode_tiled(&dec, &lat, 24, 8)?;
-        let diff = (full - tiled)?.abs()?.max_all()?.to_scalar::<f32>()?;
-        assert!(diff < 1e-4, "Abweichung {diff}");
+        for tile in [(24, 24), (40, 30), (17, 56)] {
+            let tiled = decode_tiled(&dec, &lat, tile, 8)?;
+            let diff = (&full - tiled)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(diff < 1e-4, "Abweichung {diff} bei {tile:?}");
+        }
         Ok(())
     }
 }

@@ -46,12 +46,73 @@ natural English sentences, without lists or headings, and do not begin with phra
 that captures the subject, setting, lighting and style of this image. Output only the prompt."
             }
             Self::Tags => {
-                "List the important visual elements of this image as comma-separated tags: \
-subject, clothing, pose, setting, lighting, colors, style, camera angle. Use short lowercase \
-English phrases. Output only the tags."
+                "Describe this image as a comma-separated list of tags for a text-to-image \
+generator, most important first. Start with what the image shows, then add visible details \
+such as clothing, pose, objects, background, lighting, colors, art style, camera angle and \
+framing, but only those that actually appear in the image. Each tag is a short lowercase \
+English phrase that names something visible, never a category name. Never mention things \
+that are missing. Output only the tags on one line."
             }
         }
     }
+}
+
+/// Schlagwort-Antwort aufräumen: Kategorienamen („subject“, „lighting: …“), leere
+/// Kategorien („no clothing“) und Doppelte entfernen; Ergebnis „a, b, c“.
+pub fn tidy_tags(text: &str) -> String {
+    const CATEGORIES: &[&str] = &[
+        "subject",
+        "subjects",
+        "main subject",
+        "clothing",
+        "pose",
+        "expression",
+        "facial expression",
+        "objects",
+        "setting",
+        "background",
+        "lighting",
+        "light",
+        "color",
+        "colors",
+        "colour",
+        "colours",
+        "style",
+        "art style",
+        "medium",
+        "camera angle",
+        "angle",
+        "framing",
+        "composition",
+        "mood",
+        "tags",
+    ];
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.split([',', '\n', ';']) {
+        let mut t = raw
+            .trim()
+            .trim_start_matches(['-', '*', '•', '#'])
+            .trim()
+            .trim_matches(['"', '\'', '.', '`'])
+            .trim();
+        // „lighting: soft light“ → „soft light“ (Bezeichner vor dem Doppelpunkt).
+        if let Some((label, rest)) = t.split_once(':') {
+            if label.split_whitespace().count() <= 3 {
+                t = rest.trim();
+            }
+        }
+        let lower = t.to_lowercase();
+        let empty = lower.is_empty()
+            || lower.starts_with("no ")
+            || lower.starts_with("without ")
+            || matches!(lower.as_str(), "none" | "n/a" | "unknown" | "not visible")
+            || CATEGORIES.contains(&lower.as_str());
+        if !empty && seen.insert(lower) {
+            out.push(t.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+    }
+    out.join(", ")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,5 +176,16 @@ mod tests {
         s.extra.clear();
         assert!(s.instruction().starts_with("Write a detailed"));
         assert_eq!(CaptionSettings::default().max_pixels(), 1 << 20);
+    }
+
+    #[test]
+    fn tidy_tags_drops_categories_and_absent_things() {
+        let raw = "subject, abstract, Blue, layered, blue, lighting: soft light, \
+                   no clothing, no pose,  3d   render, - studio,\nnone, camera angle.";
+        assert_eq!(
+            tidy_tags(raw),
+            "abstract, Blue, layered, soft light, 3d render, studio"
+        );
+        assert_eq!(tidy_tags("  "), "");
     }
 }

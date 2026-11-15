@@ -21,6 +21,7 @@ pub mod quantize;
 pub mod sampler;
 pub mod t5stream;
 pub mod text;
+pub mod vae;
 pub mod weights;
 
 use anyhow::{Context, Result};
@@ -321,6 +322,11 @@ impl Engine {
                 r => break r?,
             }
         };
+        let text = if settings.mode == fluxforge_core::caption::CaptionMode::Tags {
+            fluxforge_core::caption::tidy_tags(&text)
+        } else {
+            text
+        };
         let words = text.split_whitespace().count();
         emit(Event::Status(format!(
             "Bildbeschreibung fertig in {:.1} s ({words} Wörter){}",
@@ -451,7 +457,7 @@ impl Engine {
             let first = run * p.batch_size as usize;
             let batch_seeds = &seeds[first..first + p.batch_size as usize];
             let mut retries = 0;
-            let (images, stopped) = loop {
+            let (latent, stopped) = loop {
                 match self.sample_batch(
                     &p,
                     &pos,
@@ -481,6 +487,8 @@ impl Engine {
                     Err(e) => return Err(e),
                 }
             };
+            let images = self.decode_latents(&latent, emit)?;
+            drop(latent);
             for (i, image) in images.into_iter().enumerate() {
                 emit(Event::Image {
                     index: first + i,
@@ -874,6 +882,28 @@ impl Engine {
         let t = Instant::now();
         m.rebalance(want)?;
         gpu::release(&dev);
+        // Nachprüfen: Zurückholen kann mehr kosten als die Gewichte selbst (Verschnitt im
+        // Pool, Treiber). Reicht der Platz dann nicht mehr, wieder etwas auslagern.
+        let after = gpu::available(&dev).unwrap_or(usize::MAX);
+        log::info!(
+            "FLUX verteilen: Platz vorher {} MB, nötig {} MB, ausgelagert {} → {} MB, Platz \
+             nachher {} MB",
+            avail >> 20,
+            need >> 20,
+            cur >> 20,
+            m.offloaded_bytes() >> 20,
+            after.min(1 << 50) >> 20
+        );
+        if after < need {
+            m.rebalance(m.offloaded_bytes() + (need + REBALANCE_SLACK / 2 - after))?;
+            gpu::release(&dev);
+            log::warn!(
+                "FLUX verteilen: Platz {} MB < nötig {} MB – {} MB im Arbeitsspeicher",
+                after >> 20,
+                need >> 20,
+                m.offloaded_bytes() >> 20
+            );
+        }
         emit(Event::Status(format!(
             "FLUX neu verteilt in {:.1} s{}{}",
             t.elapsed().as_secs_f64(),
@@ -998,7 +1028,7 @@ impl Engine {
         first_image: usize,
         ctl: &Control,
         emit: &mut dyn FnMut(Event),
-    ) -> Result<(Vec<RgbImage>, bool)> {
+    ) -> Result<(Tensor, bool)> {
         let flux = self.flux.as_ref().expect("geladen");
         let dev = &self.device;
         let b = seeds.len();
@@ -1070,8 +1100,9 @@ impl Engine {
                 first
                     .and_then(|d| match preview_mode {
                         PreviewMethod::FullVae => vae.and_then(|(v, vd, vdt)| {
-                            vae_decode(v, vd, vdt, &d)
-                                .and_then(|i| preview::decoded_to_images(&i))
+                            let plan = vae::plan_now(vd, lh, lw, vdt);
+                            vae::decode(v, vd, vdt, &d, plan)
+                                .and_then(|(i, _)| preview::decoded_to_images(&i))
                                 .ok()
                         }),
                         _ => preview::approx_rgb(&d).ok(),
@@ -1116,29 +1147,12 @@ impl Engine {
             &mut on_step,
         )?;
 
-        let sample_peaks = gpu::take_peaks(dev);
-        let (vae, vdev, vdt) = self
-            .vae
-            .as_ref()
-            .map(|v| (&v.1, &v.2, v.3))
-            .expect("geladen");
-        gpu::release(dev); // Platz für die VAE
-        let mut images = Vec::with_capacity(b);
-        // Einzeln dekodieren: spart VRAM bei großen Batches.
-        for i in 0..b {
-            let img = vae_decode(vae, vdev, vdt, &latent.narrow(0, i, 1)?)?;
-            images.extend(preview::decoded_to_images(&img)?);
-        }
-        let vae_peaks = gpu::take_peaks(dev);
-        gpu::release(dev);
-        if let (Some((su, sr)), Some((vu, vr))) = (sample_peaks, vae_peaks) {
+        if let Some((used, reserved)) = gpu::take_peaks(dev) {
             log::info!(
-                "VRAM-Höchststände (MB): Sampling belegt {} / reserviert {}, VAE belegt {} / \
-                 reserviert {}, Grenze {}, minimal frei beim Sampling {}",
-                su >> 20,
-                sr >> 20,
-                vu >> 20,
-                vr >> 20,
+                "VRAM-Höchststände Sampling (MB): belegt {} / reserviert {}, Grenze {}, \
+                 minimal frei {}",
+                used >> 20,
+                reserved >> 20,
                 gpu::cap().map(|c| c >> 20).unwrap_or(0),
                 if min_free == usize::MAX {
                     0
@@ -1147,7 +1161,110 @@ impl Engine {
                 }
             );
         }
-        Ok((images, stopped))
+        Ok((latent, stopped))
+    }
+
+    /// Latents (B, 16, lh, lw) mit der VAE in Bilder verwandeln. Reicht der Platz nur für
+    /// kleine Kacheln, wird FLUX kurz teils in den Arbeitsspeicher geschoben, wenn das
+    /// schneller ist (danach zurück), damit die VAE größere Stücke am Stück rechnen kann.
+    fn decode_latents(
+        &mut self,
+        latent: &Tensor,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<Vec<RgbImage>> {
+        let dev = self.device.clone();
+        let (b, _, lh, lw) = latent.dims4()?;
+        let (vdev, vdt) = {
+            let v = self.vae.as_ref().expect("geladen");
+            (v.2.clone(), v.3)
+        };
+        gpu::release(&dev); // Aktivierungen des Samplings zurückgeben
+        let mut restore = None;
+        let plan = match gpu::available(&vdev) {
+            None => vae::Plan::whole(lh, lw, vdt),
+            Some(avail) => {
+                let flux = match self.flux.as_mut() {
+                    Some(LoadedFlux {
+                        model: FluxModel::Quantized(m),
+                        ..
+                    }) => Some(m),
+                    _ => None,
+                };
+                let lendable = flux
+                    .as_ref()
+                    .map(|m| (m.weight_bytes() - m.offloaded_bytes()).min(vae::MAX_LEND))
+                    .unwrap_or(0);
+                let (plan, lend) = vae::choose(lh, lw, vdt, avail, lendable);
+                if let (Some(m), true) = (flux, lend > 0) {
+                    let t = Instant::now();
+                    let cur = m.offloaded_bytes();
+                    m.rebalance(cur + lend)?;
+                    gpu::release(&dev);
+                    log::info!(
+                        "VAE: {} MB von FLUX kurz in den Arbeitsspeicher ({:.1} s) für {}",
+                        (m.offloaded_bytes() - cur) >> 20,
+                        t.elapsed().as_secs_f64(),
+                        plan.describe()
+                    );
+                    restore = Some(cur);
+                }
+                plan
+            }
+        };
+        let t = Instant::now();
+        gpu::take_peaks(&dev);
+        let decoded = (|| -> Result<(Vec<RgbImage>, vae::Plan)> {
+            let vae = &self.vae.as_ref().expect("geladen").1;
+            let mut images = Vec::with_capacity(b);
+            let mut used = plan;
+            // Einzeln dekodieren: spart VRAM bei großen Batches.
+            for i in 0..b {
+                let (img, p) = vae::decode(vae, &vdev, vdt, &latent.narrow(0, i, 1)?, used)?;
+                used = p;
+                images.extend(preview::decoded_to_images(&img)?);
+            }
+            Ok((images, used))
+        })();
+        let peaks = gpu::take_peaks(&dev);
+        gpu::release(&dev);
+        let secs = t.elapsed().as_secs_f64();
+        if let Some(cur) = restore {
+            if let Some(LoadedFlux {
+                model: FluxModel::Quantized(m),
+                ..
+            }) = self.flux.as_mut()
+            {
+                let t = Instant::now();
+                m.rebalance(cur)?;
+                gpu::release(&dev);
+                log::info!(
+                    "FLUX zurück auf die GPU in {:.1} s{}",
+                    t.elapsed().as_secs_f64(),
+                    self.vram_note()
+                );
+            }
+        }
+        let (images, used) = decoded?;
+        log::info!(
+            "VAE {} in {secs:.1} s für {b} Bild(er), geschätzt {} MB{}",
+            used.describe(),
+            used.need >> 20,
+            peaks
+                .map(|(u, r)| format!(
+                    " · Höchststand belegt {} / reserviert {} MB",
+                    u >> 20,
+                    r >> 20
+                ))
+                .unwrap_or_default()
+        );
+        if used.tiles() > 1 {
+            emit(Event::Status(format!(
+                "VAE in {} ({secs:.1} s){}",
+                used.describe(),
+                self.vram_note()
+            )));
+        }
+        Ok(images)
     }
 }
 
@@ -1167,10 +1284,14 @@ const REBALANCE_SLACK: usize = 512 << 20;
 /// Zusätzliche Auslagerung pro Wiederholversuch nach einem Speicherfehler (verdoppelt sich).
 const OOM_STEP: usize = 512 << 20;
 
-/// VRAM-Bedarf eines Sampling-Schritts über die Gewichte hinaus.
+/// VRAM-Bedarf eines Sampling-Schritts über die Gewichte hinaus. Größere Batches
+/// zerstückeln den Speicherpool stärker (gemessen bei 6 × 1 MP: 1,2 GB reserviert, aber
+/// ungenutzt), daher je weiteres Bild ein Fünftel mehr.
 fn activation_bytes(p: &GenerationParams) -> usize {
     let tokens = (p.width as usize / 16) * (p.height as usize / 16) + p.t5_max_tokens;
-    p.batch_size as usize * tokens * ACT_PER_TOKEN + ACT_BASE
+    let per_image = tokens * ACT_PER_TOKEN;
+    let b = p.batch_size.max(1) as usize;
+    b * per_image + (b - 1) * per_image / 5 + ACT_BASE
 }
 
 fn reserve_bytes(perf: &PerformanceSettings) -> usize {
@@ -1274,56 +1395,6 @@ fn quantize_with_progress(
         file.display()
     )));
     Ok(())
-}
-
-/// VAE-Dekodierung; gekachelt, wenn der Platz unter der VRAM-Grenze für das ganze Bild
-/// nicht reicht. Bei einem Speicherfehler wird mit kleineren Kacheln wiederholt.
-fn vae_decode(
-    vae: &flux::autoencoder::AutoEncoder,
-    dev: &Device,
-    dt: DType,
-    latent: &Tensor,
-) -> candle_core::Result<Tensor> {
-    let l = latent.to_device(dev)?.to_dtype(dt)?;
-    let (_, _, lh, lw) = l.dims4()?;
-    let dec = |x: &Tensor| vae.decode(x);
-    let Some(avail) = gpu::available(dev) else {
-        return vae.decode(&l);
-    };
-    // Grobe Schätzung des Spitzenbedarfs: Feature-Maps (128 Kanäle, f32 in GroupNorm)
-    // in voller Auflösung plus Attention-Matrix im Mittelblock.
-    let px = lh * lw * 64;
-    let tokens = lh * lw;
-    let need = px * 128 * 4 * 3 + tokens * tokens * dt.size_in_bytes() * 2;
-    if avail > need + (256 << 20) {
-        match vae.decode(&l) {
-            Ok(t) => return Ok(t),
-            Err(e) if gpu::is_oom(&format!("{e:?}")) => {
-                log::warn!("VAE: Speicher reicht nicht für das ganze Bild – kachle");
-                gpu::release(dev);
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    let tiles: &[usize] = if avail > (1536 << 20) {
-        &[80, 48, 32]
-    } else {
-        &[48, 32]
-    };
-    log::info!(
-        "VAE gekachelt: {} MB Platz, geschätzt nötig {} MB",
-        avail >> 20,
-        need >> 20
-    );
-    for (i, &tile) in tiles.iter().enumerate() {
-        match preview::decode_tiled(&dec, &l, tile, 16) {
-            Err(e) if i + 1 < tiles.len() && gpu::is_oom(&format!("{e:?}")) => {
-                gpu::release(dev);
-            }
-            r => return r,
-        }
-    }
-    unreachable!("Kachelliste ist nicht leer")
 }
 
 /// Rauschen (B, 16, lh, lw) – jedes Bild mit eigenem Seed (ChaCha8, Box-Muller-frei).
