@@ -11,6 +11,7 @@
 //! Alle Ereignisse (Status, Schritt mit Vorschau, fertiges Bild) gehen über
 //! einen Callback raus; die UI läuft dadurch nie blockiert.
 
+pub mod caption;
 pub mod fused;
 pub mod gpu;
 pub mod lora;
@@ -79,6 +80,11 @@ pub enum Event {
         seconds: f64,
         interrupted: bool,
     },
+    /// Bild → Prompt: bisheriger Text; `done` beim Endergebnis.
+    Caption {
+        text: String,
+        done: bool,
+    },
 }
 
 /// Steuerung aus der UI (thread-sicher).
@@ -139,6 +145,8 @@ pub struct Engine {
     text: Option<LoadedText>,
     vae: Option<(PathBuf, flux::autoencoder::AutoEncoder, Device, DType)>,
     cond_cache: HashMap<String, Conditioning>,
+    /// Bild-zu-Text-Modell (Gewichte im Arbeitsspeicher, zum Rechnen auf der GPU).
+    caption: Option<caption::Captioner>,
 }
 
 impl Engine {
@@ -164,7 +172,13 @@ impl Engine {
             text: None,
             vae: None,
             cond_cache: HashMap::new(),
+            caption: None,
         })
+    }
+
+    /// Rechengerät (None = CPU), z. B. für VRAM-Messungen.
+    pub fn device(&self) -> Option<&Device> {
+        (!self.device.is_cpu()).then_some(&self.device)
     }
 
     pub fn device_description(&self) -> String {
@@ -178,8 +192,12 @@ impl Engine {
             *self = Self::new(paths, perf).expect("Engine::new ist unfehlbar");
             return;
         }
+        if paths.caption_model != self.paths.caption_model {
+            self.caption = None;
+        }
         if perf.vram_reserve_mb != self.perf.vram_reserve_mb {
             // Neue Obergrenze gilt für einen frischen Speicherpool → GPU-Modelle neu laden.
+            self.caption_to_ram();
             self.flux = None;
             self.vae = None;
             if !self.perf.text_encoder_cpu {
@@ -205,11 +223,166 @@ impl Engine {
         self.flux = None;
         self.text = None;
         self.vae = None;
+        self.caption = None;
         gpu::release(&self.device);
+    }
+
+    /// Bild-zu-Text-Modell von der GPU in den Arbeitsspeicher (gibt ~5 GB VRAM frei).
+    fn caption_to_ram(&mut self) {
+        if let Some(c) = &mut self.caption {
+            if !c.model.device().is_cpu() {
+                if let Err(e) = c.model.move_to(&Device::Cpu) {
+                    log::warn!("Bild-zu-Text-Modell auslagern: {e:#}");
+                    self.caption = None;
+                }
+                gpu::release(&self.device);
+            }
+        }
+    }
+
+    /// Bild → Prompt mit Qwen3-VL. FLUX wird dafür so weit wie nötig in den
+    /// Arbeitsspeicher verschoben; der nächste Bildauftrag holt es zurück.
+    pub fn caption(
+        &mut self,
+        img: &RgbImage,
+        settings: &fluxforge_core::caption::CaptionSettings,
+        ctl: &Control,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<String> {
+        let dir = req(
+            &self.paths.caption_model,
+            "Bild-zu-Text-Modell (Qwen3-VL-Ordner)",
+        )?;
+        let dt = if self.device.is_cpu() {
+            DType::F32
+        } else {
+            // Qwen rechnet in bf16 (f16 kann überlaufen); RTX 30xx und neuer können das.
+            DType::BF16
+        };
+        if self.caption.as_ref().map(|c| c.dir != dir).unwrap_or(true) {
+            self.caption = None;
+            emit(Event::Status(format!(
+                "Lade Bild-zu-Text-Modell {} (einmalig pro Sitzung, große Matrizen → Q8)…",
+                dir.file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default()
+            )));
+            let t = Instant::now();
+            let c = caption::Captioner::load(&dir, dt)
+                .with_context(|| format!("Bild-zu-Text-Modell {}", dir.display()))?;
+            emit(Event::Status(format!(
+                "Bild-zu-Text-Modell geladen in {:.0} s ({:.1} GB)",
+                t.elapsed().as_secs_f64(),
+                gb(c.model.weight_bytes())
+            )));
+            self.caption = Some(c);
+        }
+        let p = caption::CaptionParams::from(settings);
+        let started = Instant::now();
+        let mut tries = 0;
+        let text = loop {
+            if !self.device.is_cpu() {
+                let (need, on_gpu) = {
+                    let c = self.caption.as_ref().expect("geladen");
+                    (c.device_bytes(&p), !c.model.device().is_cpu())
+                };
+                let weights = self
+                    .caption
+                    .as_ref()
+                    .map(|c| c.model.weight_bytes())
+                    .unwrap_or(0);
+                let extra = if tries > 0 { OOM_STEP << tries } else { 0 };
+                self.make_room(need - if on_gpu { weights } else { 0 } + extra, emit)?;
+                let c = self.caption.as_mut().expect("geladen");
+                if !on_gpu {
+                    let t = Instant::now();
+                    c.model.move_to(&self.device)?;
+                    log::info!(
+                        "Bild-zu-Text-Modell auf die GPU in {:.1} s{}",
+                        t.elapsed().as_secs_f64(),
+                        self.vram_note()
+                    );
+                }
+            }
+            let c = self.caption.as_mut().expect("geladen");
+            let res = c.caption(img, &p, &mut |t| {
+                emit(Event::Caption {
+                    text: t.to_string(),
+                    done: false,
+                });
+                !ctl.interrupt.load(Ordering::Relaxed)
+            });
+            match res {
+                Err(e) if gpu::is_oom(&e) && tries < 2 => {
+                    tries += 1;
+                    log::warn!("Bild zu Text: Speicher reicht nicht ({e}), mache mehr Platz");
+                    gpu::release(&self.device);
+                }
+                r => break r?,
+            }
+        };
+        let words = text.split_whitespace().count();
+        emit(Event::Status(format!(
+            "Bildbeschreibung fertig in {:.1} s ({words} Wörter){}",
+            started.elapsed().as_secs_f64(),
+            self.vram_note()
+        )));
+        emit(Event::Caption {
+            text: text.clone(),
+            done: true,
+        });
+        Ok(text)
+    }
+
+    /// Mindestens `need` Bytes VRAM frei machen: Text-Encoder von der GPU, dann FLUX
+    /// schrittweise in den Arbeitsspeicher, notfalls ganz entladen.
+    fn make_room(&mut self, need: usize, emit: &mut dyn FnMut(Event)) -> Result<()> {
+        let dev = self.device.clone();
+        gpu::release(&dev);
+        let avail = || gpu::available(&dev).unwrap_or(usize::MAX);
+        if avail() >= need {
+            return Ok(());
+        }
+        if self.text.is_some() && !self.perf.text_encoder_cpu {
+            self.text = None;
+            gpu::release(&dev);
+        }
+        let short = need.saturating_sub(avail());
+        if short == 0 {
+            return Ok(());
+        }
+        let t = Instant::now();
+        match self.flux.as_mut() {
+            Some(LoadedFlux {
+                model: FluxModel::Quantized(m),
+                ..
+            }) if m.weight_bytes() > m.offloaded_bytes() => {
+                let cur = m.offloaded_bytes();
+                m.rebalance((cur + short + REBALANCE_SLACK / 2).min(m.weight_bytes()))?;
+                gpu::release(&dev);
+                emit(Event::Status(format!(
+                    "FLUX für die Bildbeschreibung teils in den Arbeitsspeicher ({:.1} s){}",
+                    t.elapsed().as_secs_f64(),
+                    self.flux_note()
+                )));
+            }
+            _ => {}
+        }
+        if avail() < need && self.flux.is_some() {
+            self.flux = None;
+            gpu::release(&dev);
+            emit(Event::Status(
+                "FLUX für die Bildbeschreibung entladen (wird beim nächsten Bild neu geladen)"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn run(&mut self, job: &Job, ctl: &Control, emit: &mut dyn FnMut(Event)) -> Result<()> {
         let started = Instant::now();
+        // Das Bild-zu-Text-Modell braucht die GPU jetzt nicht: Platz für FLUX.
+        self.caption_to_ram();
         let p = job.params.sanitized();
         let flux_path = req(&self.paths.flux, "FLUX-Modell")?;
 

@@ -3,6 +3,7 @@
 use crate::help;
 use crate::worker::{Command, Message, Worker};
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
+use fluxforge_core::caption::CaptionMode;
 use fluxforge_core::config::{
     AppConfig, FluxQuant, ImageFormat, LoraPreviewMode, PreviewMethod, WeightDtype,
 };
@@ -15,6 +16,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
+
+/// Bild für „Bild → Prompt“.
+struct CaptionSource {
+    name: String,
+    image: RgbImage,
+    tex: TextureHandle,
+}
 
 struct GalleryItem {
     tex: TextureHandle,
@@ -64,6 +72,12 @@ pub struct App {
     megapixels: f32,
     forge_root: String,
     token_cache: (String, Option<(usize, usize)>),
+    caption_src: Option<CaptionSource>,
+    caption_text: String,
+    /// Läuft gerade eine Bildbeschreibung (seit wann)?
+    caption_busy: Option<Instant>,
+    /// Bereich des Bild-→-Prompt-Abschnitts (für Drag & Drop).
+    caption_rect: Option<egui::Rect>,
 }
 
 impl App {
@@ -77,6 +91,10 @@ impl App {
             AppConfig::default()
         });
         cfg.last_params = cfg.last_params.sanitized();
+        if cfg.models.caption_model.is_none() {
+            // z. B. <projekt>/models/qwen3-vl-4b-instruct
+            cfg.models.caption_model = fluxforge_core::config::find_caption_model();
+        }
         let worker = Worker::spawn(
             cfg.models.clone(),
             cfg.performance.clone(),
@@ -103,6 +121,10 @@ impl App {
             megapixels: aspect::nearest_megapixels(cfg.last_params.width, cfg.last_params.height),
             forge_root: r"D:\_AI\Forge WebUI".into(),
             token_cache: (String::new(), None),
+            caption_src: None,
+            caption_text: String::new(),
+            caption_busy: None,
+            caption_rect: None,
             cfg,
             cfg_path,
         }
@@ -195,11 +217,12 @@ impl App {
                 Message::Idle => {
                     self.job = None;
                     self.live = None;
+                    self.caption_busy = None;
                 }
                 Message::Engine(ev) => self.on_event(ctx, ev),
             }
         }
-        if self.job.is_some() {
+        if self.job.is_some() || self.caption_busy.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
@@ -207,6 +230,7 @@ impl App {
     fn on_event(&mut self, ctx: &egui::Context, ev: Event) {
         match ev {
             Event::Status(s) => self.log.push(s),
+            Event::Caption { text, done: _ } => self.caption_text = text,
             Event::Step {
                 first_image,
                 step,
@@ -329,6 +353,17 @@ impl App {
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect()
         });
+        // Über dem Bild-→-Prompt-Abschnitt losgelassen: Bild dort verwenden.
+        let over_caption = match (self.caption_rect, ctx.input(|i| i.pointer.hover_pos())) {
+            (Some(r), Some(pos)) => r.contains(pos),
+            _ => false,
+        };
+        if over_caption {
+            if let Some(p) = dropped.first() {
+                self.load_caption_image(ctx, p);
+            }
+            return;
+        }
         for p in dropped {
             match imageio::read_png_infotext(&p) {
                 Ok(Some(t)) => {
@@ -343,6 +378,237 @@ impl App {
                 Err(e) => self.error = Some(format!("{}: {e}", p.display())),
             }
         }
+    }
+
+    fn set_caption_image(&mut self, ctx: &egui::Context, name: String, image: RgbImage) {
+        // Vorschau klein halten (Textur), das Modell bekommt das volle Bild.
+        let thumb = image::imageops::thumbnail(
+            &image,
+            image.width().min(384),
+            ((image.height() as u64 * image.width().min(384) as u64) / image.width().max(1) as u64)
+                .max(1) as u32,
+        );
+        let ci = ColorImage::from_rgb(
+            [thumb.width() as usize, thumb.height() as usize],
+            thumb.as_raw(),
+        );
+        let tex = ctx.load_texture("caption-src", ci, TextureOptions::LINEAR);
+        self.caption_src = Some(CaptionSource { name, image, tex });
+    }
+
+    fn load_caption_image(&mut self, ctx: &egui::Context, p: &Path) {
+        match image::open(p) {
+            Ok(img) => {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.set_caption_image(ctx, name, img.to_rgb8());
+            }
+            Err(e) => self.error = Some(format!("{}: {e}", p.display())),
+        }
+    }
+
+    fn start_caption(&mut self) {
+        let Some(src) = &self.caption_src else {
+            return;
+        };
+        if self.cfg.models.caption_model.is_none() {
+            self.error = Some(
+                "Kein Bild-zu-Text-Modell gewählt (Einstellungen → Modelle → Bild zu Text)".into(),
+            );
+            self.show_settings = true;
+            return;
+        }
+        self.error = None;
+        self.caption_text.clear();
+        self.caption_busy = Some(Instant::now());
+        self.worker.send(Command::Caption(
+            src.image.clone(),
+            self.cfg.caption.clone(),
+        ));
+    }
+
+    /// Abschnitt „Bild → Prompt“ im linken Bereich.
+    fn ui_caption(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let resp = egui::CollapsingHeader::new(RichText::new("🖼 Bild → Prompt").strong())
+            .id_salt("caption")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("📂 Bild wählen…")
+                        .on_hover_text(help::CAPTION_IMAGE)
+                        .clicked()
+                    {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Bilder", &["png", "jpg", "jpeg", "webp", "bmp"])
+                            .pick_file()
+                        {
+                            self.load_caption_image(&ctx, &p);
+                        }
+                    }
+                    let sel = self.selected.and_then(|i| self.gallery.get(i));
+                    if ui
+                        .add_enabled(sel.is_some(), egui::Button::new("⬇ Galeriebild"))
+                        .on_hover_text("Das in der Mitte ausgewählte Bild beschreiben")
+                        .clicked()
+                    {
+                        if let Some(it) = sel {
+                            let (name, img) =
+                                (format!("Galeriebild (Seed {})", it.seed), it.image.clone());
+                            self.set_caption_image(&ctx, name, img);
+                        }
+                    }
+                });
+                match &self.caption_src {
+                    Some(src) => {
+                        let size = src.tex.size_vec2();
+                        let scale = (ui.available_width() / size.x).min(180.0 / size.y).min(1.0);
+                        ui.image((src.tex.id(), size * scale));
+                        ui.label(RichText::new(&src.name).small().weak());
+                    }
+                    None => {
+                        ui.label(RichText::new("Bild wählen oder hierher ziehen.").weak());
+                    }
+                }
+
+                let c = &mut self.cfg.caption;
+                egui::Grid::new("caption-grid")
+                    .num_columns(2)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Art").on_hover_text(help::CAPTION_MODE);
+                        egui::ComboBox::from_id_salt("caption-mode")
+                            .selected_text(c.mode.label())
+                            .show_ui(ui, |ui| {
+                                for m in CaptionMode::ALL {
+                                    ui.selectable_value(&mut c.mode, m, m.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text(help::CAPTION_MODE);
+                        ui.end_row();
+
+                        ui.label("Bilddetails").on_hover_text(help::CAPTION_DETAIL);
+                        egui::ComboBox::from_id_salt("caption-mp")
+                            .selected_text(format!("{} MP", c.megapixels).replace('.', ","))
+                            .show_ui(ui, |ui| {
+                                for mp in [0.25f32, 0.5, 1.0, 1.5] {
+                                    ui.selectable_value(
+                                        &mut c.megapixels,
+                                        mp,
+                                        format!("{mp} MP").replace('.', ","),
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_text(help::CAPTION_DETAIL);
+                        ui.end_row();
+
+                        ui.label("Länge").on_hover_text(help::CAPTION_TOKENS);
+                        ui.add(
+                            egui::Slider::new(&mut c.max_tokens, 64..=1024)
+                                .step_by(16.0)
+                                .suffix(" Tokens"),
+                        )
+                        .on_hover_text(help::CAPTION_TOKENS);
+                        ui.end_row();
+
+                        ui.label("Abwechslung").on_hover_text(help::CAPTION_TEMP);
+                        ui.add(
+                            egui::Slider::new(&mut c.temperature, 0.0..=1.2)
+                                .step_by(0.05)
+                                .fixed_decimals(2),
+                        )
+                        .on_hover_text(help::CAPTION_TEMP);
+                        ui.end_row();
+                    });
+                let hint = if c.mode == CaptionMode::Custom {
+                    "Anweisung, z. B. Describe only the clothing in detail."
+                } else {
+                    "Zusatz (optional), z. B. Call the woman emmaa."
+                };
+                ui.add(
+                    egui::TextEdit::multiline(&mut c.extra)
+                        .desired_rows(1)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(hint),
+                )
+                .on_hover_text(help::CAPTION_EXTRA);
+
+                let busy = self.caption_busy;
+                let can = self.caption_src.is_some() && self.job.is_none() && busy.is_none();
+                ui.horizontal(|ui| {
+                    if let Some(t) = busy {
+                        ui.spinner();
+                        ui.label(format!("beschreibe… {:.0} s", t.elapsed().as_secs_f32()));
+                        if ui.button("⏹ Stopp").clicked() {
+                            self.worker.control.interrupt.store(true, Ordering::Relaxed);
+                        }
+                    } else if ui
+                        .add_enabled(
+                            can,
+                            egui::Button::new(RichText::new("✨ Prompt erzeugen").strong()),
+                        )
+                        .on_hover_text(help::CAPTION_RUN)
+                        .clicked()
+                    {
+                        self.start_caption();
+                    }
+                });
+                if !self.caption_text.is_empty() || busy.is_some() {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.caption_text)
+                            .desired_rows(5)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.horizontal(|ui| {
+                        let ready = busy.is_none() && !self.caption_text.trim().is_empty();
+                        if ui
+                            .add_enabled(ready, egui::Button::new("⬆ In Prompt übernehmen"))
+                            .on_hover_text(
+                                "Ersetzt den Prompt; LoRA-Tags im Prompt bleiben erhalten",
+                            )
+                            .clicked()
+                        {
+                            let tags = lora_tags(&self.cfg.last_params.prompt);
+                            let text = self.caption_text.trim().to_string();
+                            self.cfg.last_params.prompt = if tags.is_empty() {
+                                text
+                            } else {
+                                format!("{text} {tags}")
+                            };
+                        }
+                        if ui
+                            .add_enabled(ready, egui::Button::new("➕ Anhängen"))
+                            .on_hover_text("Hängt den Text an den Prompt an")
+                            .clicked()
+                        {
+                            let p = &mut self.cfg.last_params.prompt;
+                            if !p.trim().is_empty() {
+                                p.push_str(if p.ends_with('\n') { "" } else { "\n" });
+                            }
+                            p.push_str(self.caption_text.trim());
+                        }
+                        if ui
+                            .add_enabled(ready, egui::Button::new("📋"))
+                            .on_hover_text("Kopieren")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(self.caption_text.clone());
+                        }
+                    });
+                }
+            });
+        self.caption_rect = Some(
+            resp.header_response.rect.union(
+                resp.body_response
+                    .map(|b| b.rect)
+                    .unwrap_or(egui::Rect::NOTHING),
+            ),
+        );
     }
 
     fn save_as_lora_preview(&mut self) {
@@ -444,6 +710,8 @@ impl App {
                             .color(col),
                     );
                 }
+
+                self.ui_caption(ui);
 
                 let cfg_on = self.cfg.last_params.uses_true_cfg();
                 ui.label(RichText::new("Negativer Prompt").strong())
@@ -653,8 +921,14 @@ impl App {
         } else {
             let btn = egui::Button::new(RichText::new("Generieren").size(18.0).strong())
                 .fill(Color32::from_rgb(196, 98, 32));
-            if ui.add_sized([ui.available_width(), 42.0], btn).clicked()
-                || ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl)
+            let free = self.caption_busy.is_none();
+            let clicked = ui
+                .add_enabled_ui(free, |ui| ui.add_sized([ui.available_width(), 42.0], btn))
+                .inner
+                .on_disabled_hover_text("Bildbeschreibung läuft noch")
+                .clicked();
+            if free
+                && (clicked || ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl))
             {
                 self.start();
             }
@@ -1171,6 +1445,8 @@ impl App {
                 apply_engine |= path_row(ui, "T5-XXL", &mut m.t5, &["safetensors"]);
                 apply_engine |= path_row(ui, "CLIP-L", &mut m.clip_l, &["safetensors"]);
                 apply_engine |= path_row(ui, "VAE (ae)", &mut m.vae, &["safetensors", "sft"]);
+                apply_engine |= path_row(ui, "Bild zu Text", &mut m.caption_model, &[]);
+                ui.label(RichText::new(help::CAPTION_MODEL).small().weak());
 
                 ui.label(RichText::new("LoRA-Ordner").strong());
                 let mut remove = None;
@@ -1388,7 +1664,12 @@ fn path_row(ui: &mut egui::Ui, label: &str, value: &mut Option<PathBuf>, exts: &
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        let ok = value.as_ref().map(|p| p.is_file()).unwrap_or(false);
+        // Ohne Dateiendungen: Ordner statt Datei wählen.
+        let folder = exts.is_empty();
+        let ok = value
+            .as_ref()
+            .map(|p| if folder { p.is_dir() } else { p.is_file() })
+            .unwrap_or(false);
         let color = if ok || s.is_empty() {
             ui.visuals().text_color()
         } else {
@@ -1408,13 +1689,31 @@ fn path_row(ui: &mut egui::Ui, label: &str, value: &mut Option<PathBuf>, exts: &
             changed = true;
         }
         if ui.button("…").clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter(label, exts).pick_file() {
+            let picked = if folder {
+                rfd::FileDialog::new().pick_folder()
+            } else {
+                rfd::FileDialog::new().add_filter(label, exts).pick_file()
+            };
+            if let Some(p) = picked {
                 *value = Some(p);
                 changed = true;
             }
         }
     });
     changed
+}
+
+/// Alle `<lora:…>`-Tags eines Prompts (zum Erhalten beim Ersetzen des Textes).
+fn lora_tags(prompt_text: &str) -> String {
+    let mut tags = Vec::new();
+    let mut rest = prompt_text;
+    while let Some(i) = rest.find("<lora:") {
+        let r = &rest[i..];
+        let Some(j) = r.find('>') else { break };
+        tags.push(&r[..=j]);
+        rest = &r[j + 1..];
+    }
+    tags.join(" ")
 }
 
 fn sigma_plot(ui: &mut egui::Ui, sig: &[f64]) {
@@ -1498,6 +1797,15 @@ fn open_path(p: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_lora_tags() {
+        assert_eq!(
+            lora_tags("a cat <lora:fluffy:0.8>, b <lora:x:1:0.5> c"),
+            "<lora:fluffy:0.8> <lora:x:1:0.5>"
+        );
+        assert_eq!(lora_tags("no tags"), "");
+    }
 
     #[test]
     fn rewrites_lora_tags() {

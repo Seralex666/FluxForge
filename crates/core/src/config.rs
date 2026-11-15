@@ -68,6 +68,8 @@ pub struct ModelPaths {
     pub vae: Option<PathBuf>,
     /// Ordner mit LoRAs (rekursiv durchsucht).
     pub lora_dirs: Vec<PathBuf>,
+    /// Ordner des Bild-zu-Text-Modells (Qwen3-VL im Hugging-Face-Format).
+    pub caption_model: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -190,6 +192,8 @@ pub struct AppConfig {
     pub performance: PerformanceSettings,
     /// Zuletzt benutzte Parameter (werden beim Start wiederhergestellt).
     pub last_params: GenerationParams,
+    /// Bild → Prompt
+    pub caption: crate::caption::CaptionSettings,
 }
 
 impl AppConfig {
@@ -325,6 +329,26 @@ pub fn app_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Bild-zu-Text-Modell suchen: Unterordner von `<programmordner>/models` mit einer
+/// Qwen3-VL-`config.json`.
+pub fn find_caption_model() -> Option<PathBuf> {
+    find_caption_model_in(&app_home().join("models"))
+}
+
+fn find_caption_model_in(dir: &Path) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.into_iter().find(|d| {
+        std::fs::read_to_string(d.join("config.json"))
+            .map(|s| s.contains("\"qwen3_vl\""))
+            .unwrap_or(false)
+    })
+}
+
 /// Relativen Pfad (z. B. `outputs`) gegen den Programmordner auflösen statt gegen
 /// das Arbeitsverzeichnis, das beim Start per Doppelklick zufällig ist.
 pub fn resolve(path: &Path) -> PathBuf {
@@ -378,6 +402,20 @@ pub fn walk(dir: &Path, depth: usize) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_qwen3_vl_folder() {
+        let tmp = std::env::temp_dir().join(format!("ff-models-{}", std::process::id()));
+        let other = tmp.join("a-other");
+        let qwen = tmp.join("qwen3-vl-4b-instruct");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&qwen).unwrap();
+        std::fs::write(other.join("config.json"), r#"{"model_type": "llama"}"#).unwrap();
+        assert_eq!(find_caption_model_in(&tmp), None);
+        std::fs::write(qwen.join("config.json"), r#"{"model_type": "qwen3_vl"}"#).unwrap();
+        assert_eq!(find_caption_model_in(&tmp), Some(qwen));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn home_skips_cargo_target_dir() {

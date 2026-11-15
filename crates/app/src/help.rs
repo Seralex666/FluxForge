@@ -86,3 +86,42 @@ Passt FLUX nicht ganz darunter, bleiben einzelne Schichten im Arbeitsspeicher un
 kurz auf die Karte kopiert (etwa 0,1 s je GB und Schritt).\n\
 1024 MB (Standard) reicht für Windows-Desktop und Browser · mehr bei Videos/Spielen nebenbei ·\n\
 weniger = etwas schneller, aber riskanter. Eine Änderung lädt FLUX beim nächsten Bild neu.";
+
+pub const CAPTION_IMAGE: &str = "Bild für die Beschreibung wählen (PNG, JPG, WebP).\n\
+Du kannst ein Bild auch direkt auf diesen Abschnitt ziehen.";
+
+pub const CAPTION_MODE: &str = "Was aus dem Bild werden soll:\n\
+FLUX-Prompt ausführlich – ein langer englischer Absatz: Motiv, Kleidung, Pose, Ort,\n\
+Bildaufbau, Licht, Farben, Stimmung, Stil/Kamera. Ideal, um ein Bild nachzubauen.\n\
+FLUX-Prompt kurz – 1–2 Sätze, gut als Ausgangspunkt zum Selberschreiben.\n\
+Schlagworte – kommagetrennte Begriffe (wie Tags für LoRA-Training).\n\
+Eigene Anweisung – du schreibst selbst, was das Modell tun soll (Englisch klappt am besten).";
+
+pub const CAPTION_DETAIL: &str = "Mit wie vielen Pixeln das Modell das Bild ansieht.\n\
+1 MP ≈ 1024 Bild-Tokens: erkennt feine Details (Schmuck, Text, Muster).\n\
+0,5 MP – schneller, reicht für Motiv und Stimmung.\n\
+1,5 MP – noch genauer, braucht etwas mehr Zeit und Grafikspeicher.";
+
+pub const CAPTION_TOKENS: &str = "Höchstlänge der Antwort (1 Token ≈ ¾ Wort).\n\
+400 reicht für einen ausführlichen Prompt (~250 Wörter). Das Modell hört meist von\n\
+selbst früher auf. FLUX liest höchstens 256 bzw. 512 T5-Tokens.";
+
+pub const CAPTION_TEMP: &str = "Abwechslung (Temperatur).\n\
+0 = bei gleichem Bild immer derselbe Text.\n\
+0,7 = Empfehlung von Qwen: natürlicher, bei jedem Klick etwas anders.\n\
+Über 1 wird es kreativ, aber auch ungenauer.";
+
+pub const CAPTION_EXTRA: &str = "Zusatz zur Anweisung, z. B.:\n\
+Call the woman emmaa. – Trigger-Wort einer LoRA einbauen\n\
+Do not mention the background. – Hintergrund weglassen\n\
+Bei „Eigene Anweisung“ ist dieses Feld die ganze Anweisung.";
+
+pub const CAPTION_RUN: &str = "Beschreibt das Bild mit Qwen3-VL.\n\
+Beim ersten Mal wird das Modell geladen (bis ~1 min von der HDD), danach ~10–30 s.\n\
+FLUX wird dafür kurz in den Arbeitsspeicher verschoben und beim nächsten Bild\n\
+automatisch zurückgeholt (1–2 s).";
+
+pub const CAPTION_MODEL: &str =
+    "Ordner mit Qwen3-VL im Hugging-Face-Format (config.json, tokenizer.json,\n\
+*.safetensors), z. B. models\\qwen3-vl-4b-instruct. Wird beim Start automatisch im Ordner\n\
+„models“ neben dem Programm gesucht.";

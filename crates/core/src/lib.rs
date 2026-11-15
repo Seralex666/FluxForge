@@ -9,8 +9,10 @@
 //! * [`lora_lib`] – LoRA-Ordner, Vorschaubilder, Metadaten, Hashes
 //! * [`imageio`]  – Speichern mit eingebetteten Parametern
 //! * [`config`]   – Pfade und Einstellungen (TOML), Import aus Forge
+//! * [`caption`]  – Einstellungen für „Bild → Prompt“
 
 pub mod aspect;
+pub mod caption;
 pub mod config;
 pub mod filename;
 pub mod imageio;

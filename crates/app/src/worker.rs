@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 pub enum Command {
     Run(Job),
+    /// Bild → Prompt
+    Caption(image::RgbImage, fluxforge_core::caption::CaptionSettings),
     Reconfigure(ModelPaths, PerformanceSettings),
     Unload,
 }
@@ -56,6 +58,18 @@ impl Worker {
                             if let Err(e) = res {
                                 log::error!("{e:#}");
                                 send(Message::Error(format!("{e:#}")));
+                            }
+                            send(Message::Idle);
+                        }
+                        Command::Caption(img, settings) => {
+                            ctl.interrupt
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                            let res = engine.caption(&img, &settings, &ctl, &mut |ev| {
+                                send(Message::Engine(ev))
+                            });
+                            if let Err(e) = res {
+                                log::error!("{e:#}");
+                                send(Message::Error(format!("Bild zu Text: {e:#}")));
                             }
                             send(Message::Idle);
                         }

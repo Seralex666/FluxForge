@@ -13,6 +13,8 @@ aber konzentriert auf das Wesentliche: eine EXE, kein Python, kein Browser.
 * PNG speichert alle Parameter im Forge-Format; Forge-PNGs per Drag & Drop
   wieder einlesen
 * Pfade aus einer bestehenden Forge-Installation mit einem Klick übernehmen
+* **Bild → Prompt**: Qwen3-VL beschreibt ein Bild als FLUX-Prompt (ausführlich,
+  kurz, Schlagworte oder eigene Anweisung) – nativ, ohne Zusatzprogramm
 
 Dokumentation:
 
@@ -66,6 +68,26 @@ nicht darunter, bleiben einzelne Schichten im Arbeitsspeicher und werden pro
 Schritt kurz auf die Karte kopiert (etwa 0,1 s je GB und Schritt).
 
 Ohne `--features cuda` läuft alles auf der CPU (nur zum Testen sinnvoll).
+
+### Bild → Prompt (Qwen3-VL)
+
+Modell: [Qwen/Qwen3-VL-4B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct)
+(alle Dateien, 8,3 GB) in einen Ordner unter `models/` neben dem Programm legen,
+z. B. `models\qwen3-vl-4b-instruct` – wird beim Start gefunden, sonst in den
+Einstellungen wählen. Beim ersten Beschreiben wird es in den Arbeitsspeicher
+geladen (große Matrizen als Q8, ≈ 4,7 GB) und bleibt dort für die Sitzung. Zum
+Rechnen kommt es auf die GPU; FLUX macht dafür so weit wie nötig Platz im
+Arbeitsspeicher und wird beim nächsten Bild automatisch zurückgeholt.
+
+Ohne Oberfläche testen:
+
+```powershell
+cargo run --release --features cuda -p fluxforge-engine --example caption -- fluxforge.toml bild.png flux
+```
+
+Einstellungen, Cache (`cache`) und relative Ausgabeordner (`outputs`) liegen
+neben der EXE – oder, wenn sie aus `target\release` eines Quellcode-Ordners
+startet, im Projektordner, damit `cargo clean` nichts davon löscht.
 
 ## Tests
 
