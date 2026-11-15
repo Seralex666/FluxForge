@@ -63,6 +63,18 @@ pub fn available(dev: &Device) -> Option<usize> {
     })
 }
 
+/// Wie [`available`], aber ohne ungenutzte Lücken im Pool: Platz für *große* neue
+/// Blöcke (VAE-Puffer von mehreren GB passen selten in zerstückelte Reste).
+pub fn available_fresh(dev: &Device) -> Option<usize> {
+    let (free, _) = mem_info(dev)?;
+    let (_, reserved) = imp::pool_usage(dev).unwrap_or((0, 0));
+    let from_driver = free.saturating_sub(RESERVE.load(Ordering::Relaxed));
+    Some(match cap() {
+        Some(c) => from_driver.min(c.saturating_sub(reserved)),
+        None => from_driver,
+    })
+}
+
 /// Eingestellte Reserve in Bytes.
 pub fn reserve() -> usize {
     RESERVE.load(Ordering::Relaxed)

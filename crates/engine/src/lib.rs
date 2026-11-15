@@ -1185,7 +1185,8 @@ impl Engine {
         };
         gpu::release(&dev); // Aktivierungen des Samplings zurückgeben
         let mut restore = None;
-        let plan = match gpu::available(&vdev) {
+        // Große VAE-Puffer brauchen frischen Platz: ungenutzte Lücken im Pool zählen nicht.
+        let plan = match gpu::available_fresh(&vdev) {
             None => vae::Plan::whole(lh, lw, vdt),
             Some(avail) => {
                 let flux = match self.flux.as_mut() {
@@ -1205,6 +1206,13 @@ impl Engine {
                     let cur = m.offloaded_bytes();
                     m.rebalance(cur + lend)?;
                     gpu::release(&dev);
+                    // Nachprüfen: Bleiben Reste der Schichten im Pool hängen, fehlt etwas.
+                    let now = gpu::available_fresh(&vdev).unwrap_or(usize::MAX);
+                    let room = lendable.saturating_sub(m.offloaded_bytes() - cur);
+                    if now < plan.need && room > 0 {
+                        m.rebalance(m.offloaded_bytes() + (plan.need - now).min(room))?;
+                        gpu::release(&dev);
+                    }
                     log::info!(
                         "VAE: {} MB von FLUX kurz in den Arbeitsspeicher ({:.1} s) für {}",
                         (m.offloaded_bytes() - cur) >> 20,
