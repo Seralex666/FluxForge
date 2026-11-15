@@ -249,7 +249,7 @@ impl Engine {
         ctl: &Control,
         emit: &mut dyn FnMut(Event),
     ) -> Result<String> {
-        let dir = req(
+        let dir = req_dir(
             &self.paths.caption_model,
             "Bild-zu-Text-Modell (Qwen3-VL-Ordner)",
         )?;
@@ -1387,6 +1387,15 @@ fn req(p: &Option<PathBuf>, what: &str) -> Result<PathBuf> {
         Some(p) if p.is_file() => Ok(p.clone()),
         Some(p) => anyhow::bail!("{what}: Datei nicht gefunden: {}", p.display()),
         None => anyhow::bail!("{what}: kein Pfad gesetzt (Einstellungen → Modelle)"),
+    }
+}
+
+/// Wie [`req`], aber für einen Ordner (z. B. ein Modell im Hugging-Face-Format).
+fn req_dir(p: &Option<PathBuf>, what: &str) -> Result<PathBuf> {
+    match p {
+        Some(p) if p.is_dir() => Ok(p.clone()),
+        Some(p) => anyhow::bail!("{what}: Ordner nicht gefunden: {}", p.display()),
+        None => anyhow::bail!("{what}: kein Ordner gesetzt (Einstellungen → Modelle)"),
     }
 }
 
