@@ -187,7 +187,10 @@ mod imp {
     pub fn install_cap(dev: &Device, reserve: usize) -> Option<usize> {
         let ctx = bind(dev)?;
         let (free, total) = result::mem_get_info().ok()?;
-        let cap = free.saturating_sub(reserve);
+        // Auf 64 MB abrunden: der Treiber rundet maxSize auf seine Blockgröße auf
+        // (gemessen: 10217 MB → 10240 MB) – so bleibt die Grenze auch danach eingehalten.
+        const GRAIN: usize = 64 << 20;
+        let cap = free.saturating_sub(reserve) / GRAIN * GRAIN;
         if cap < (2 << 30) {
             log::warn!(
                 "Nur {} MB VRAM frei abzüglich Reserve – keine Obergrenze gesetzt",

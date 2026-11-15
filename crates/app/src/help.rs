@@ -17,9 +17,9 @@ pub const MEGAPIXEL: &str =
 Die Knöpfe darüber wählen die Form (1:1, 16:9 …), diese Auswahl die Pixelmenge;\n\
 Breite und Höhe werden daraus berechnet (Vielfache von 16). Umschalten ändert die Größe sofort.\n\
 0,5 MP – Entwürfe, etwa halb so lange pro Schritt\n\
-1 MP – FLUX-Standard (trainiert auf ~1 MP), z. B. 1024×1024 oder 1360×768\n\
-1,5 MP – mehr Details, etwa 1,7× so lange\n\
-2 MP – sinnvolles Maximum, 2,2–2,5× so lange und mehr VRAM; darüber drohen Doppelungen.";
+1 MP – FLUX-Standard (trainiert auf ~1 MP), z. B. 1024×1024 oder 1360×768 (RTX 3060: 5,1 s/Schritt)\n\
+1,5 MP – mehr Details, etwa 1,5× so lange (RTX 3060: 7,6 s/Schritt)\n\
+2 MP – sinnvolles Maximum, etwa 2,1× so lange (RTX 3060: 10,9 s/Schritt); darüber drohen Doppelungen.";
 
 pub const STEPS: &str = "Anzahl Sampling-Schritte (Modellaufrufe bei Euler).\n\
 20 = Forge-Standard · 15 Entwurf · 25–30 Final · >40 kaum sichtbarer Gewinn.";
