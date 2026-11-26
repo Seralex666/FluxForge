@@ -125,3 +125,14 @@ pub const CAPTION_MODEL: &str =
     "Ordner mit Qwen3-VL im Hugging-Face-Format (config.json, tokenizer.json,\n\
 *.safetensors), z. B. models\\qwen3-vl-4b-instruct. Wird beim Start automatisch im Ordner\n\
 „models“ neben dem Programm gesucht.";
+
+pub const TAB_PROMPT: &str =
+    "Prompt, Negativ-Prompt, aktive LoRAs, Bildgröße, Schritte, Seed und Batch.";
+pub const TAB_SAMPLING: &str =
+    "Sampler, Scheduler, Guidance (Distilled CFG / CFG) und erweiterte Einstellungen.";
+pub const TAB_LORAS: &str =
+    "Alle LoRAs als Bildraster. Klick = Details, Doppelklick = in den Prompt.";
+pub const CAPTION_TAB: &str =
+    "Ein Bild mit Qwen3-VL beschreiben lassen und als Prompt übernehmen.\n\
+Du kannst ein Bild auch direkt auf diesen Tab ziehen.";
+pub const LORA_THUMB: &str = "Größe der Vorschaubilder im LoRA-Raster (wird gespeichert).";

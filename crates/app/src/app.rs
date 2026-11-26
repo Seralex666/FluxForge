@@ -1,11 +1,12 @@
-//! Hauptfenster: Regler links, Bild + Galerie in der Mitte, LoRAs rechts.
+//! Hauptfenster: links Tabs (Prompt, Sampling, LoRAs, Bild → Prompt) mit festem
+//! „Generieren“ unten, in der Mitte Bild + Galerie.
 
 use crate::help;
 use crate::worker::{Command, Message, Worker};
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
 use fluxforge_core::caption::CaptionMode;
 use fluxforge_core::config::{
-    AppConfig, FluxQuant, ImageFormat, LoraPreviewMode, PreviewMethod, WeightDtype,
+    AppConfig, FluxQuant, ImageFormat, LoraPreviewMode, PreviewMethod, SideTab, WeightDtype,
 };
 use fluxforge_core::lora_lib::{self, LoraEntry};
 use fluxforge_core::params::{limits, GenerationParams, SamplerKind, SchedulerKind, ShiftMode};
@@ -432,10 +433,10 @@ impl App {
     /// Abschnitt „Bild → Prompt“ im linken Bereich.
     fn ui_caption(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let resp = egui::CollapsingHeader::new(RichText::new("🖼 Bild → Prompt").strong())
-            .id_salt("caption")
-            .default_open(false)
-            .show(ui, |ui| {
+        ui.label(RichText::new("Bild → Prompt").strong())
+            .on_hover_text(help::CAPTION_TAB);
+        {
+            {
                 ui.horizontal(|ui| {
                     if ui
                         .button("📂 Bild wählen…")
@@ -465,7 +466,7 @@ impl App {
                 match &self.caption_src {
                     Some(src) => {
                         let size = src.tex.size_vec2();
-                        let scale = (ui.available_width() / size.x).min(180.0 / size.y).min(1.0);
+                        let scale = (ui.available_width() / size.x).min(360.0 / size.y).min(1.0);
                         ui.image((src.tex.id(), size * scale));
                         ui.label(RichText::new(&src.name).small().weak());
                     }
@@ -580,6 +581,7 @@ impl App {
                             } else {
                                 format!("{text} {tags}")
                             };
+                            self.cfg.ui.tab = SideTab::Prompt;
                         }
                         if ui
                             .add_enabled(ready, egui::Button::new("➕ Anhängen"))
@@ -591,6 +593,7 @@ impl App {
                                 p.push_str(if p.ends_with('\n') { "" } else { "\n" });
                             }
                             p.push_str(self.caption_text.trim());
+                            self.cfg.ui.tab = SideTab::Prompt;
                         }
                         if ui
                             .add_enabled(ready, egui::Button::new("📋"))
@@ -601,14 +604,8 @@ impl App {
                         }
                     });
                 }
-            });
-        self.caption_rect = Some(
-            resp.header_response.rect.union(
-                resp.body_response
-                    .map(|b| b.rect)
-                    .unwrap_or(egui::Rect::NOTHING),
-            ),
-        );
+            }
+        }
     }
 
     fn save_as_lora_preview(&mut self) {
@@ -676,242 +673,113 @@ impl App {
         });
     }
 
-    fn ui_params(&mut self, ui: &mut egui::Ui) {
-        let running = self.job.is_some();
-        ui.spacing_mut().slider_width = (ui.available_width() - 150.0).clamp(140.0, 320.0);
-        egui::ScrollArea::vertical()
-            .id_salt("params")
-            .show(ui, |ui| {
-                // Prompt
-                ui.label(RichText::new("Prompt").strong())
-                    .on_hover_text(help::PROMPT);
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.cfg.last_params.prompt)
-                        .desired_rows(5)
-                        .desired_width(f32::INFINITY),
-                );
-                if self.token_cache.0 != self.cfg.last_params.prompt {
-                    let clean = prompt::parse(&self.cfg.last_params.prompt).text;
-                    self.token_cache = (
-                        self.cfg.last_params.prompt.clone(),
-                        TextEncoders::count_tokens(&clean),
-                    );
-                }
-                if let Some((t5, clip)) = self.token_cache.1 {
-                    let max = self.cfg.last_params.t5_max_tokens;
-                    let col = if t5 > max {
-                        Color32::from_rgb(220, 90, 60)
+    /// Linke Seite: Tabs oben, Inhalt in der Mitte (scrollt), „Generieren“ immer unten.
+    fn ui_side(&mut self, ui: &mut egui::Ui) {
+        let n_active = prompt::parse(&self.cfg.last_params.prompt).loras.len();
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            let tabs = [
+                (SideTab::Prompt, "Prompt".to_string(), help::TAB_PROMPT),
+                (
+                    SideTab::Sampling,
+                    "Sampling".to_string(),
+                    help::TAB_SAMPLING,
+                ),
+                (
+                    SideTab::Loras,
+                    if n_active > 0 {
+                        format!("LoRAs ({n_active})")
                     } else {
-                        ui.visuals().weak_text_color()
-                    };
-                    ui.label(
-                        RichText::new(format!("T5 {t5}/{max} · CLIP {clip}/77"))
-                            .small()
-                            .color(col),
-                    );
+                        "LoRAs".to_string()
+                    },
+                    help::TAB_LORAS,
+                ),
+                (
+                    SideTab::Caption,
+                    "Bild → Prompt".to_string(),
+                    help::CAPTION_TAB,
+                ),
+            ];
+            for (tab, label, tip) in tabs {
+                let selected = self.cfg.ui.tab == tab;
+                let mut text = RichText::new(label).size(15.0);
+                if selected {
+                    text = text.strong();
                 }
-
-                self.ui_caption(ui);
-
-                let cfg_on = self.cfg.last_params.uses_true_cfg();
-                ui.label(RichText::new("Negativer Prompt").strong())
-                    .on_hover_text(help::NEGATIVE);
-                ui.add_enabled(
-                    cfg_on,
-                    egui::TextEdit::multiline(&mut self.cfg.last_params.negative_prompt)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(if cfg_on {
-                            ""
-                        } else {
-                            "nur aktiv bei CFG Scale > 1"
-                        }),
-                );
-                ui.separator();
-
-                self.ui_size(ui);
-                ui.separator();
-
-                let p = &mut self.cfg.last_params;
-                egui::Grid::new("sampling")
-                    .num_columns(2)
-                    .spacing([8.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Schritte").on_hover_text(help::STEPS);
-                        ui.add(egui::Slider::new(
-                            &mut p.steps,
-                            limits::STEPS_MIN..=limits::STEPS_MAX,
-                        ));
-                        ui.end_row();
-
-                        ui.label("Sampler").on_hover_text(help::SAMPLER);
-                        egui::ComboBox::from_id_salt("sampler")
-                            .selected_text(p.sampler.label())
-                            .show_ui(ui, |ui| {
-                                for s in SamplerKind::ALL {
-                                    ui.selectable_value(&mut p.sampler, s, s.label());
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("Scheduler").on_hover_text(help::SCHEDULER);
-                        egui::ComboBox::from_id_salt("scheduler")
-                            .selected_text(p.scheduler.label())
-                            .show_ui(ui, |ui| {
-                                for s in SchedulerKind::ALL {
-                                    ui.selectable_value(&mut p.scheduler, s, s.label());
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("Distilled CFG").on_hover_text(help::DCFG);
-                        ui.add(
-                            egui::Slider::new(
-                                &mut p.distilled_cfg_scale,
-                                limits::DCFG_MIN..=limits::DCFG_MAX,
-                            )
-                            .step_by(0.1)
-                            .fixed_decimals(1),
-                        );
-                        ui.end_row();
-
-                        ui.label("CFG Scale").on_hover_text(help::CFG);
-                        ui.add(
-                            egui::Slider::new(&mut p.cfg_scale, limits::CFG_MIN..=limits::CFG_MAX)
-                                .step_by(0.1)
-                                .fixed_decimals(1),
-                        )
-                        .on_hover_text(help::CFG);
-                        ui.end_row();
-
-                        if p.uses_true_cfg() {
-                            ui.label("CFG bis").on_hover_text(help::CFG_END);
-                            let mut pct = (p.cfg_end * 100.0).round() as u32;
-                            let min = (limits::CFG_END_MIN * 100.0) as u32;
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut pct, min..=100)
-                                        .step_by(5.0)
-                                        .suffix(" % der Schritte"),
-                                )
-                                .on_hover_text(help::CFG_END)
-                                .changed()
-                            {
-                                p.cfg_end = pct as f32 / 100.0;
-                            }
-                            ui.end_row();
-
-                            ui.label("");
-                            let (k, n) = (p.cfg_steps(), p.steps.max(1) as usize);
-                            ui.label(
-                                RichText::new(format!(
-                                    "⚠ {k} von {n} Schritten rechnen doppelt: +{:.0} % Zeit",
-                                    100.0 * k as f32 / n as f32
-                                ))
-                                .small()
-                                .color(ui.visuals().warn_fg_color),
-                            )
-                            .on_hover_text(help::CFG);
-                            ui.end_row();
-                        }
-
-                        ui.label("Seed").on_hover_text(help::SEED);
-                        ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut p.seed).range(-1..=4_294_967_293i64));
-                            if ui.button("🎲").on_hover_text("Zufällig (-1)").clicked() {
-                                p.seed = -1;
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("Batch count").on_hover_text(help::BATCH_COUNT);
-                        ui.add(
-                            egui::Slider::new(&mut p.batch_count, 1..=limits::BATCH_COUNT_MAX)
-                                .logarithmic(true),
-                        );
-                        ui.end_row();
-
-                        ui.label("Batch size").on_hover_text(help::BATCH_SIZE);
-                        ui.add(egui::Slider::new(
-                            &mut p.batch_size,
-                            1..=limits::BATCH_SIZE_MAX,
-                        ));
-                        ui.end_row();
-                    });
-
-                // σ-Kurve
-                let mu = schedule::mu_for(p.shift, p.image_seq_len());
-                let sig = schedule::sigmas(p.scheduler, p.steps as usize, mu);
-                sigma_plot(ui, &sig);
-
-                egui::CollapsingHeader::new("Erweitert")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Shift").on_hover_text(help::SHIFT);
-                            let mut mode = match p.shift {
-                                ShiftMode::ForgeFixed => 0,
-                                ShiftMode::Dynamic => 1,
-                                ShiftMode::Manual(_) => 2,
-                            };
-                            ui.selectable_value(&mut mode, 0, "Forge (fest)");
-                            ui.selectable_value(&mut mode, 1, "Dynamisch");
-                            ui.selectable_value(&mut mode, 2, "Manuell");
-                            p.shift = match (mode, p.shift) {
-                                (0, _) => ShiftMode::ForgeFixed,
-                                (1, _) => ShiftMode::Dynamic,
-                                (_, ShiftMode::Manual(v)) => ShiftMode::Manual(v),
-                                _ => ShiftMode::Manual(1.15f64.exp()),
-                            };
-                        });
-                        if let ShiftMode::Manual(v) = &mut p.shift {
-                            ui.add(
-                                egui::Slider::new(v, 1.0..=8.0)
-                                    .text("Shift")
-                                    .fixed_decimals(2),
-                            );
-                        }
-                        ui.label(
-                            RichText::new(format!("μ = {mu:.3} · Shift = {:.2}", mu.exp()))
-                                .small()
-                                .weak(),
-                        );
-                        ui.add_enabled(
-                            p.sampler.is_stochastic(),
-                            egui::Slider::new(&mut p.eta, 0.0..=1.0).text("Eta"),
-                        )
-                        .on_hover_text(help::ETA);
-                        ui.horizontal(|ui| {
-                            ui.label("T5-Tokens").on_hover_text(help::T5_TOKENS);
-                            ui.selectable_value(&mut p.t5_max_tokens, 256, "256");
-                            ui.selectable_value(&mut p.t5_max_tokens, 512, "512");
-                        });
-                    });
-
-                let evals = p.total_model_evals();
-                ui.label(
-                    RichText::new(format!(
-                        "{} Bild(er) · {evals} Modellaufrufe",
-                        p.total_images()
-                    ))
-                    .small()
-                    .weak(),
-                );
-            });
-
-        ui.add_space(6.0);
+                if ui
+                    .add(egui::Button::selectable(selected, text).min_size(Vec2::new(0.0, 28.0)))
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.cfg.ui.tab = tab;
+                }
+            }
+        });
         ui.separator();
-        if running {
+
+        // Unten fest: bleibt sichtbar, egal wie lang der Inhalt darüber ist.
+        egui::Panel::bottom("generate")
+            .resizable(false)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)))
+            .show(ui, |ui| self.ui_generate(ui));
+        // Details der gewählten LoRA fest über „Generieren“: das Raster springt nicht.
+        if let (SideTab::Loras, Some(i)) = (self.cfg.ui.tab, self.selected_lora) {
+            egui::Panel::bottom("lora_details")
+                .resizable(false)
+                .frame(egui::Frame::group(ui.style()))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.ui_lora_details(ui, i);
+                });
+        }
+
+        let tab = self.cfg.ui.tab;
+        self.caption_rect = None;
+        let out = egui::ScrollArea::vertical()
+            .id_salt(("side", tab as u8))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 190.0).clamp(120.0, 320.0);
+                match tab {
+                    SideTab::Prompt => self.ui_tab_prompt(ui),
+                    SideTab::Sampling => self.ui_tab_sampling(ui),
+                    SideTab::Loras => self.ui_tab_loras(ui),
+                    SideTab::Caption => self.ui_caption(ui),
+                }
+            });
+        if tab == SideTab::Caption {
+            // Ganzer Bereich nimmt hineingezogene Bilder für die Bildbeschreibung an.
+            self.caption_rect = Some(out.inner_rect);
+        }
+    }
+
+    /// „Generieren“ bzw. Abbrechen/Überspringen mit Kurzinfo zum Auftrag.
+    fn ui_generate(&mut self, ui: &mut egui::Ui) {
+        let p = &self.cfg.last_params;
+        ui.label(
+            RichText::new(format!(
+                "{}×{} · {} Schritte · {} Bild(er) · {} Modellaufrufe",
+                p.width,
+                p.height,
+                p.steps,
+                p.total_images(),
+                p.total_model_evals()
+            ))
+            .small()
+            .weak(),
+        );
+        if self.job.is_some() {
             let ctl = self.worker.control.clone();
             ui.horizontal(|ui| {
+                let w = (ui.available_width() - 8.0) / 2.0;
                 if ui
-                    .add_sized([150.0, 36.0], egui::Button::new("⏹ Abbrechen"))
+                    .add_sized([w, 38.0], egui::Button::new("⏹ Abbrechen"))
                     .clicked()
                 {
                     ctl.interrupt.store(true, Ordering::Relaxed);
                 }
                 if ui
-                    .add_sized([150.0, 36.0], egui::Button::new("⏭ Überspringen"))
+                    .add_sized([w, 38.0], egui::Button::new("⏭ Überspringen"))
                     .on_hover_text("Aktuellen Durchlauf beenden, nächsten starten")
                     .clicked()
                 {
@@ -925,6 +793,7 @@ impl App {
             let clicked = ui
                 .add_enabled_ui(free, |ui| ui.add_sized([ui.available_width(), 42.0], btn))
                 .inner
+                .on_hover_text("Strg+Enter")
                 .on_disabled_hover_text("Bildbeschreibung läuft noch")
                 .clicked();
             if free
@@ -932,8 +801,223 @@ impl App {
             {
                 self.start();
             }
-            ui.label(RichText::new("Strg+Enter").small().weak());
         }
+    }
+
+    /// Tab „Prompt“: Prompt, aktive LoRAs, Negativ-Prompt, Größe, Schritte, Seed, Batch.
+    fn ui_tab_prompt(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Prompt").strong())
+            .on_hover_text(help::PROMPT);
+        ui.add(
+            egui::TextEdit::multiline(&mut self.cfg.last_params.prompt)
+                .desired_rows(8)
+                .desired_width(f32::INFINITY),
+        );
+        if self.token_cache.0 != self.cfg.last_params.prompt {
+            let clean = prompt::parse(&self.cfg.last_params.prompt).text;
+            self.token_cache = (
+                self.cfg.last_params.prompt.clone(),
+                TextEncoders::count_tokens(&clean),
+            );
+        }
+        if let Some((t5, clip)) = self.token_cache.1 {
+            let max = self.cfg.last_params.t5_max_tokens;
+            let col = if t5 > max {
+                Color32::from_rgb(220, 90, 60)
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            ui.label(
+                RichText::new(format!("T5 {t5}/{max} · CLIP {clip}/77"))
+                    .small()
+                    .color(col),
+            );
+        }
+
+        ui.add_space(4.0);
+        self.ui_active_loras(ui, true);
+
+        let cfg_on = self.cfg.last_params.uses_true_cfg();
+        ui.label(RichText::new("Negativer Prompt").strong())
+            .on_hover_text(help::NEGATIVE);
+        ui.add_enabled(
+            cfg_on,
+            egui::TextEdit::multiline(&mut self.cfg.last_params.negative_prompt)
+                .desired_rows(2)
+                .desired_width(f32::INFINITY)
+                .hint_text(if cfg_on {
+                    ""
+                } else {
+                    "nur aktiv bei CFG Scale > 1 (Tab Sampling)"
+                }),
+        );
+        ui.separator();
+
+        self.ui_size(ui);
+        ui.separator();
+
+        let p = &mut self.cfg.last_params;
+        egui::Grid::new("basics")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Schritte").on_hover_text(help::STEPS);
+                ui.add(egui::Slider::new(
+                    &mut p.steps,
+                    limits::STEPS_MIN..=limits::STEPS_MAX,
+                ));
+                ui.end_row();
+
+                ui.label("Seed").on_hover_text(help::SEED);
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut p.seed).range(-1..=4_294_967_293i64));
+                    if ui.button("🎲").on_hover_text("Zufällig (-1)").clicked() {
+                        p.seed = -1;
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Batch count").on_hover_text(help::BATCH_COUNT);
+                ui.add(
+                    egui::Slider::new(&mut p.batch_count, 1..=limits::BATCH_COUNT_MAX)
+                        .logarithmic(true),
+                );
+                ui.end_row();
+
+                ui.label("Batch size").on_hover_text(help::BATCH_SIZE);
+                ui.add(egui::Slider::new(
+                    &mut p.batch_size,
+                    1..=limits::BATCH_SIZE_MAX,
+                ));
+                ui.end_row();
+            });
+    }
+
+    /// Tab „Sampling“: Sampler, Scheduler, CFG, σ-Kurve, Shift, Eta, T5-Tokens.
+    fn ui_tab_sampling(&mut self, ui: &mut egui::Ui) {
+        let p = &mut self.cfg.last_params;
+        egui::Grid::new("sampling")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Sampler").on_hover_text(help::SAMPLER);
+                egui::ComboBox::from_id_salt("sampler")
+                    .selected_text(p.sampler.label())
+                    .show_ui(ui, |ui| {
+                        for s in SamplerKind::ALL {
+                            ui.selectable_value(&mut p.sampler, s, s.label());
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Scheduler").on_hover_text(help::SCHEDULER);
+                egui::ComboBox::from_id_salt("scheduler")
+                    .selected_text(p.scheduler.label())
+                    .show_ui(ui, |ui| {
+                        for s in SchedulerKind::ALL {
+                            ui.selectable_value(&mut p.scheduler, s, s.label());
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Distilled CFG").on_hover_text(help::DCFG);
+                ui.add(
+                    egui::Slider::new(
+                        &mut p.distilled_cfg_scale,
+                        limits::DCFG_MIN..=limits::DCFG_MAX,
+                    )
+                    .step_by(0.1)
+                    .fixed_decimals(1),
+                );
+                ui.end_row();
+
+                ui.label("CFG Scale").on_hover_text(help::CFG);
+                ui.add(
+                    egui::Slider::new(&mut p.cfg_scale, limits::CFG_MIN..=limits::CFG_MAX)
+                        .step_by(0.1)
+                        .fixed_decimals(1),
+                )
+                .on_hover_text(help::CFG);
+                ui.end_row();
+
+                if p.uses_true_cfg() {
+                    ui.label("CFG bis").on_hover_text(help::CFG_END);
+                    let mut pct = (p.cfg_end * 100.0).round() as u32;
+                    let min = (limits::CFG_END_MIN * 100.0) as u32;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut pct, min..=100)
+                                .step_by(5.0)
+                                .suffix(" % der Schritte"),
+                        )
+                        .on_hover_text(help::CFG_END)
+                        .changed()
+                    {
+                        p.cfg_end = pct as f32 / 100.0;
+                    }
+                    ui.end_row();
+
+                    ui.label("");
+                    let (k, n) = (p.cfg_steps(), p.steps.max(1) as usize);
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ {k} von {n} Schritten rechnen doppelt: +{:.0} % Zeit",
+                            100.0 * k as f32 / n as f32
+                        ))
+                        .small()
+                        .color(ui.visuals().warn_fg_color),
+                    )
+                    .on_hover_text(help::CFG);
+                    ui.end_row();
+                }
+            });
+
+        // σ-Kurve
+        let mu = schedule::mu_for(p.shift, p.image_seq_len());
+        let sig = schedule::sigmas(p.scheduler, p.steps as usize, mu);
+        sigma_plot(ui, &sig);
+
+        ui.separator();
+        ui.label(RichText::new("Erweitert").strong());
+        ui.horizontal(|ui| {
+            ui.label("Shift").on_hover_text(help::SHIFT);
+            let mut mode = match p.shift {
+                ShiftMode::ForgeFixed => 0,
+                ShiftMode::Dynamic => 1,
+                ShiftMode::Manual(_) => 2,
+            };
+            ui.selectable_value(&mut mode, 0, "Forge (fest)");
+            ui.selectable_value(&mut mode, 1, "Dynamisch");
+            ui.selectable_value(&mut mode, 2, "Manuell");
+            p.shift = match (mode, p.shift) {
+                (0, _) => ShiftMode::ForgeFixed,
+                (1, _) => ShiftMode::Dynamic,
+                (_, ShiftMode::Manual(v)) => ShiftMode::Manual(v),
+                _ => ShiftMode::Manual(1.15f64.exp()),
+            };
+        });
+        if let ShiftMode::Manual(v) = &mut p.shift {
+            ui.add(
+                egui::Slider::new(v, 1.0..=8.0)
+                    .text("Shift")
+                    .fixed_decimals(2),
+            );
+        }
+        ui.label(
+            RichText::new(format!("μ = {mu:.3} · Shift = {:.2}", mu.exp()))
+                .small()
+                .weak(),
+        );
+        ui.add_enabled(
+            p.sampler.is_stochastic(),
+            egui::Slider::new(&mut p.eta, 0.0..=1.0).text("Eta"),
+        )
+        .on_hover_text(help::ETA);
+        ui.horizontal(|ui| {
+            ui.label("T5-Tokens").on_hover_text(help::T5_TOKENS);
+            ui.selectable_value(&mut p.t5_max_tokens, 256, "256");
+            ui.selectable_value(&mut p.t5_max_tokens, 512, "512");
+        });
     }
 
     fn ui_size(&mut self, ui: &mut egui::Ui) {
@@ -1176,129 +1260,246 @@ impl App {
         }
     }
 
-    fn ui_loras(&mut self, ui: &mut egui::Ui) {
+    /// LoRAs im Prompt mit Gewichtsreglern. `link` = Knopf zum LoRA-Tab zeigen.
+    fn ui_active_loras(&mut self, ui: &mut egui::Ui, link: bool) {
+        let parsed = prompt::parse(&self.cfg.last_params.prompt);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("LoRAs").strong())
+            ui.label(RichText::new("Aktive LoRAs").strong())
                 .on_hover_text(help::LORA);
+            if parsed.loras.is_empty() {
+                ui.label(RichText::new("keine").weak());
+            }
+            if link && ui.small_button("auswählen…").clicked() {
+                self.cfg.ui.tab = SideTab::Loras;
+            }
+        });
+        for l in &parsed.loras {
+            ui.horizontal(|ui| {
+                let mut w = l.unet_weight;
+                let found = self
+                    .loras
+                    .iter()
+                    .any(|e| e.name.eq_ignore_ascii_case(&l.name));
+                let name = if found {
+                    RichText::new(&l.name)
+                } else {
+                    RichText::new(format!("{} (fehlt)", l.name))
+                        .color(Color32::from_rgb(220, 90, 60))
+                };
+                if ui
+                    .add(egui::DragValue::new(&mut w).speed(0.01).range(-3.0..=3.0))
+                    .on_hover_text("Stärke (ziehen oder tippen)")
+                    .changed()
+                {
+                    self.cfg.last_params.prompt =
+                        replace_lora_weight(&self.cfg.last_params.prompt, &l.name, w);
+                }
+                if ui
+                    .small_button("✕")
+                    .on_hover_text("Aus dem Prompt entfernen")
+                    .clicked()
+                {
+                    self.cfg.last_params.prompt =
+                        remove_lora(&self.cfg.last_params.prompt, &l.name);
+                }
+                ui.label(name);
+            });
+        }
+        ui.add_space(4.0);
+    }
+
+    /// Tab „LoRAs“: Suche, Vorschaugröße, Details der gewählten LoRA, Raster mit Vorschaubildern.
+    fn ui_tab_loras(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.lora_filter)
+                    .hint_text("Suchen…")
+                    .desired_width(ui.available_width() - 40.0),
+            );
             if ui
-                .small_button("⟳")
+                .button("⟳")
                 .on_hover_text("Ordner neu einlesen")
                 .clicked()
             {
                 self.rescan_loras();
             }
         });
-        ui.add(egui::TextEdit::singleline(&mut self.lora_filter).hint_text("Suchen…"));
+        ui.horizontal(|ui| {
+            ui.label("Vorschaugröße").on_hover_text(help::LORA_THUMB);
+            ui.add(
+                egui::Slider::new(&mut self.cfg.ui.lora_thumb, 80.0..=320.0)
+                    .step_by(10.0)
+                    .suffix(" px"),
+            );
+        });
+        ui.separator();
+        self.ui_active_loras(ui, false);
 
-        // Aktive LoRAs im Prompt mit Gewichtsreglern
-        let parsed = prompt::parse(&self.cfg.last_params.prompt);
-        if !parsed.loras.is_empty() {
-            ui.label(RichText::new("Aktiv").small().weak());
-            for l in &parsed.loras {
-                ui.horizontal(|ui| {
-                    let mut w = l.unet_weight;
-                    let found = self
-                        .loras
-                        .iter()
-                        .any(|e| e.name.eq_ignore_ascii_case(&l.name));
-                    let name = if found {
-                        RichText::new(&l.name)
-                    } else {
-                        RichText::new(format!("{} (fehlt)", l.name))
-                            .color(Color32::from_rgb(220, 90, 60))
-                    };
-                    ui.label(name);
-                    if ui
-                        .add(egui::DragValue::new(&mut w).speed(0.01).range(-3.0..=3.0))
-                        .changed()
-                    {
-                        self.cfg.last_params.prompt =
-                            replace_lora_weight(&self.cfg.last_params.prompt, &l.name, w);
-                    }
-                    if ui.small_button("✕").clicked() {
-                        self.cfg.last_params.prompt =
-                            remove_lora(&self.cfg.last_params.prompt, &l.name);
-                    }
-                });
-            }
-            ui.separator();
+        if self.loras.is_empty() {
+            ui.label(RichText::new("Keine LoRAs. Ordner in den Einstellungen hinzufügen.").weak());
+            return;
         }
-
+        ui.label(
+            RichText::new("Klick: Details · Doppelklick: in den Prompt")
+                .small()
+                .weak(),
+        );
         let filter = self.lora_filter.to_lowercase();
-        let height = ui.available_height()
-            - if self.selected_lora.is_some() {
-                260.0
-            } else {
-                0.0
-            };
-        egui::ScrollArea::vertical()
-            .id_salt("lora_list")
-            .max_height(height.max(120.0))
-            .show(ui, |ui| {
-                let mut last_folder = None::<String>;
-                for i in 0..self.loras.len() {
-                    let e = &self.loras[i];
-                    if !filter.is_empty()
-                        && !e.name.to_lowercase().contains(&filter)
-                        && !e.folder.to_lowercase().contains(&filter)
-                    {
-                        continue;
-                    }
-                    if last_folder.as_deref() != Some(e.folder.as_str()) {
-                        last_folder = Some(e.folder.clone());
-                        if !e.folder.is_empty() {
-                            ui.label(RichText::new(format!("📁 {}", e.folder)).small().weak());
-                        }
-                    }
-                    let thumb = self.thumb(ui.ctx(), i);
-                    let e = self.loras[i].clone();
-                    let is_flux = e.train.detected != lora_lib::LoraFamily::Other;
-                    ui.horizontal(|ui| {
-                        match &thumb {
-                            Some(t) => {
-                                ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(40.0)));
-                            }
-                            None => {
-                                ui.add_sized(
-                                    [40.0, 40.0],
-                                    egui::Label::new(RichText::new("—").weak()),
-                                );
-                            }
-                        }
-                        let mut text = RichText::new(&e.name);
-                        if !is_flux {
-                            text = text.weak().italics();
-                        }
-                        let resp = ui.selectable_label(self.selected_lora == Some(i), text);
-                        let resp = if is_flux {
-                            resp
-                        } else {
-                            resp.on_hover_text("Keine FLUX-LoRA erkannt")
-                        };
-                        if resp.clicked() {
-                            self.selected_lora = Some(i);
-                        }
-                        if resp.double_clicked()
-                            || ui
-                                .small_button("+")
-                                .on_hover_text("In Prompt einfügen")
-                                .clicked()
-                        {
-                            self.insert_lora(i);
-                        }
-                    });
-                }
-                if self.loras.is_empty() {
-                    ui.label(
-                        RichText::new("Keine LoRAs. Ordner in den Einstellungen hinzufügen.")
-                            .weak(),
-                    );
+        let active: Vec<String> = prompt::parse(&self.cfg.last_params.prompt)
+            .loras
+            .into_iter()
+            .map(|l| l.name.to_lowercase())
+            .collect();
+        // Nach Ordner gruppiert; neue Vorschaubilder nur für Sichtbares und höchstens
+        // ein paar pro Bild (Dateien von der HDD laden kostet Zeit).
+        let mut budget = 6usize;
+        let mut start = 0;
+        while start < self.loras.len() {
+            let folder = self.loras[start].folder.clone();
+            let end = (start..self.loras.len())
+                .find(|&j| self.loras[j].folder != folder)
+                .unwrap_or(self.loras.len());
+            let shown: Vec<usize> = (start..end)
+                .filter(|&j| {
+                    let e = &self.loras[j];
+                    filter.is_empty()
+                        || e.name.to_lowercase().contains(&filter)
+                        || e.folder.to_lowercase().contains(&filter)
+                })
+                .collect();
+            start = end;
+            if shown.is_empty() {
+                continue;
+            }
+            if !folder.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("📁 {folder}")).strong());
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                for &i in &shown {
+                    let is_active = active.contains(&self.loras[i].name.to_lowercase());
+                    self.lora_cell(ui, i, is_active, &mut budget);
                 }
             });
+        }
+    }
 
-        if let Some(i) = self.selected_lora {
-            ui.separator();
-            self.ui_lora_details(ui, i);
+    /// Eine Kachel im LoRA-Raster.
+    fn lora_cell(&mut self, ui: &mut egui::Ui, i: usize, is_active: bool, budget: &mut usize) {
+        let size = self.cfg.ui.lora_thumb;
+        let name_h = 18.0;
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(size, size + name_h), egui::Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let thumb = self.thumb(ui.ctx(), i, budget);
+        let e = &self.loras[i];
+        let is_flux = e.train.detected != lora_lib::LoraFamily::Other;
+        let square = egui::Rect::from_min_size(rect.min, Vec2::splat(size));
+        let painter = ui.painter_at(rect);
+        let visuals = ui.visuals();
+        painter.rect_filled(square, 6.0, visuals.extreme_bg_color);
+        match &thumb {
+            Some(t) => {
+                // Seitenverhältnis behalten, mittig ins Quadrat.
+                let s = t.size_vec2();
+                let k = (size / s.x).min(size / s.y);
+                let r = egui::Rect::from_center_size(square.center(), s * k);
+                painter.image(
+                    t.id(),
+                    r,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            None => {
+                painter.text(
+                    square.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "keine Vorschau",
+                    egui::FontId::proportional(12.0),
+                    visuals.weak_text_color(),
+                );
+            }
+        }
+        // Name unter dem Bild, notfalls gekürzt.
+        let max_chars = ((size / 7.0) as usize).max(6);
+        let mut name: String = e.name.chars().take(max_chars).collect();
+        if e.name.chars().count() > max_chars {
+            name.pop();
+            name.push('…');
+        }
+        let color = if is_flux {
+            visuals.text_color()
+        } else {
+            visuals.weak_text_color()
+        };
+        painter.text(
+            egui::pos2(rect.center().x, square.bottom() + 2.0),
+            egui::Align2::CENTER_TOP,
+            name,
+            egui::FontId::proportional(12.5),
+            color,
+        );
+        let accent = Color32::from_rgb(230, 140, 50);
+        if is_active {
+            // Im Prompt: Häkchen oben rechts.
+            let c = egui::pos2(square.right() - 12.0, square.top() + 12.0);
+            painter.circle_filled(c, 10.0, accent);
+            painter.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                "✔",
+                egui::FontId::proportional(12.0),
+                Color32::BLACK,
+            );
+        }
+        let stroke = if self.selected_lora == Some(i) {
+            Some(egui::Stroke::new(2.5, accent))
+        } else if resp.hovered() {
+            Some(egui::Stroke::new(
+                1.5,
+                visuals.widgets.hovered.fg_stroke.color,
+            ))
+        } else {
+            None
+        };
+        if let Some(st) = stroke {
+            painter.rect_stroke(square.shrink(1.0), 6.0, st, egui::StrokeKind::Inside);
+        }
+        let tip = format!(
+            "{}{}{}\nKlick: Details · Doppelklick: in den Prompt",
+            e.name,
+            if e.folder.is_empty() {
+                String::new()
+            } else {
+                format!("\n📁 {}", e.folder)
+            },
+            if is_flux {
+                ""
+            } else {
+                "\nKeine FLUX-LoRA erkannt"
+            }
+        );
+        let big = thumb.clone();
+        let resp = resp.on_hover_ui(|ui| {
+            if let Some(t) = &big {
+                let s = t.size_vec2();
+                let k = (320.0 / s.x).min(400.0 / s.y);
+                ui.add(egui::Image::new(t).fit_to_exact_size(s * k));
+            }
+            ui.label(tip);
+        });
+        if resp.double_clicked() {
+            self.insert_lora(i);
+        } else if resp.clicked() {
+            self.selected_lora = if self.selected_lora == Some(i) {
+                None
+            } else {
+                Some(i)
+            };
         }
     }
 
@@ -1306,7 +1507,36 @@ impl App {
         let Some(e) = self.loras.get(i).cloned() else {
             return;
         };
-        ui.label(RichText::new(&e.name).strong());
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&e.name).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui
+                    .small_button("✕")
+                    .on_hover_text("Details schließen")
+                    .clicked();
+            });
+        });
+        if close {
+            self.selected_lora = None;
+            return;
+        }
+        let tex = self.lora_thumbs.get(&e.path).cloned().flatten();
+        ui.horizontal_top(|ui| {
+            if let Some(t) = &tex {
+                let s = t.size_vec2();
+                let k = (110.0 / s.x).min(140.0 / s.y);
+                ui.add(
+                    egui::Image::new(t)
+                        .fit_to_exact_size(s * k)
+                        .corner_radius(4.0),
+                );
+            }
+            ui.vertical(|ui| self.ui_lora_info(ui, i, &e));
+        });
+    }
+
+    fn ui_lora_info(&mut self, ui: &mut egui::Ui, i: usize, e: &LoraEntry) {
         ui.label(
             RichText::new(format!(
                 "{:.0} MB · Rang {} · Alpha {} · {} Tensoren",
@@ -1398,17 +1628,28 @@ impl App {
         }
     }
 
-    fn thumb(&mut self, ctx: &egui::Context, i: usize) -> Option<TextureHandle> {
+    /// Vorschaubild einer LoRA (zwischengespeichert). Lädt höchstens `budget` neue pro Bild.
+    fn thumb(
+        &mut self,
+        ctx: &egui::Context,
+        i: usize,
+        budget: &mut usize,
+    ) -> Option<TextureHandle> {
         let e = &self.loras[i];
         if let Some(t) = self.lora_thumbs.get(&e.path) {
             return t.clone();
         }
+        if *budget == 0 {
+            ctx.request_repaint();
+            return None;
+        }
+        *budget -= 1;
         let tex = e
             .preview
             .as_ref()
             .and_then(|p| image::open(p).ok())
             .map(|img| {
-                let img = img.thumbnail(96, 96).to_rgb8();
+                let img = img.thumbnail(320, 320).to_rgb8();
                 let ci = ColorImage::from_rgb(
                     [img.width() as usize, img.height() as usize],
                     img.as_raw(),
@@ -1633,16 +1874,11 @@ impl eframe::App for App {
                     .weak(),
             );
         });
-        egui::Panel::left("params")
+        egui::Panel::left("side")
             .resizable(true)
-            .default_size(400.0)
-            .min_size(320.0)
-            .show(ui, |ui| self.ui_params(ui));
-        egui::Panel::right("loras")
-            .resizable(true)
-            .default_size(300.0)
-            .min_size(220.0)
-            .show(ui, |ui| self.ui_loras(ui));
+            .default_size(460.0)
+            .min_size(360.0)
+            .show(ui, |ui| self.ui_side(ui));
         egui::CentralPanel::default().show(ui, |ui| self.ui_center(ui));
         if self.show_settings {
             self.ui_settings(&ctx);

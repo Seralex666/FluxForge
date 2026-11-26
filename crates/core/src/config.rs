@@ -194,6 +194,36 @@ pub struct AppConfig {
     pub last_params: GenerationParams,
     /// Bild → Prompt
     pub caption: crate::caption::CaptionSettings,
+    /// Oberfläche (offener Bereich, Vorschaugrößen)
+    pub ui: UiSettings,
+}
+
+/// Bereiche der linken Seite (Tabs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SideTab {
+    #[default]
+    Prompt,
+    Sampling,
+    Loras,
+    Caption,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    /// Zuletzt offener Bereich links.
+    pub tab: SideTab,
+    /// Kantenlänge der LoRA-Vorschaubilder in Pixeln.
+    pub lora_thumb: f32,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            tab: SideTab::Prompt,
+            lora_thumb: 140.0,
+        }
+    }
 }
 
 impl AppConfig {
