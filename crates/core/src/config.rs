@@ -70,6 +70,27 @@ pub struct ModelPaths {
     pub lora_dirs: Vec<PathBuf>,
     /// Ordner des Bild-zu-Text-Modells (Qwen3-VL im Hugging-Face-Format).
     pub caption_model: Option<PathBuf>,
+    /// Z-Image Turbo Transformer (`z_image_turbo_bf16.safetensors` oder `.gguf`).
+    pub zimage_turbo: Option<PathBuf>,
+    /// Z-Image (Basis) Transformer.
+    pub zimage_base: Option<PathBuf>,
+    /// Text-Encoder für Z-Image: Qwen3-4B (`qwen_3_4b.safetensors` oder diffusers-Ordner).
+    pub qwen3: Option<PathBuf>,
+    /// `tokenizer.json` von Qwen3. Leer = neben dem Text-Encoder bzw. vom
+    /// Bild-zu-Text-Modell (gleiches Vokabular).
+    pub qwen3_tokenizer: Option<PathBuf>,
+}
+
+impl ModelPaths {
+    /// Transformer-Datei des gewählten Modells.
+    pub fn transformer(&self, m: crate::params::ModelKind) -> &Option<PathBuf> {
+        use crate::params::ModelKind::*;
+        match m {
+            Flux1Dev => &self.flux,
+            ZImageTurbo => &self.zimage_turbo,
+            ZImageBase => &self.zimage_base,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -196,6 +217,8 @@ pub struct AppConfig {
     pub caption: crate::caption::CaptionSettings,
     /// Oberfläche (offener Bereich, Vorschaugrößen)
     pub ui: UiSettings,
+    /// Zuletzt benutzte Sampling-Werte je Modell (für den Modellwechsel).
+    pub presets: Vec<crate::params::SamplingPreset>,
 }
 
 /// Bereiche der linken Seite (Tabs).
@@ -227,6 +250,35 @@ impl Default for UiSettings {
 }
 
 impl AppConfig {
+    /// Modell wechseln: Sampling-Werte des bisherigen Modells merken, die des neuen
+    /// (zuletzt benutzte oder empfohlene) übernehmen. Prompt, Größe, Seed bleiben.
+    pub fn switch_model(&mut self, to: crate::params::ModelKind) {
+        let cur = self.last_params.preset();
+        if cur.model == to {
+            return;
+        }
+        self.presets.retain(|p| p.model != cur.model);
+        self.presets.push(cur);
+        let next = self
+            .presets
+            .iter()
+            .find(|p| p.model == to)
+            .cloned()
+            .unwrap_or_else(|| to.default_preset());
+        self.last_params.apply_preset(&next);
+    }
+
+    /// Fremde Parameter übernehmen (PNG-Info, Galerie). Gehören sie zu einem anderen
+    /// Modell, werden die Sampling-Werte des bisherigen vorher gemerkt.
+    pub fn adopt_params(&mut self, p: crate::params::GenerationParams) {
+        let cur = self.last_params.preset();
+        if cur.model != p.model {
+            self.presets.retain(|x| x.model != cur.model);
+            self.presets.push(cur);
+        }
+        self.last_params = p;
+    }
+
     /// Standard-Speicherort: `fluxforge.toml` im Programmordner ([`app_home`]),
     /// sonst Benutzer-Config-Ordner.
     pub fn default_path() -> PathBuf {
@@ -321,6 +373,30 @@ impl AppConfig {
                 (n.starts_with("ae") || n.contains("flux")) && is_model(n)
             });
         }
+        let zimage = |n: &str| {
+            (n.contains("z_image") || n.contains("z-image") || n.contains("zimage")) && is_model(n)
+        };
+        let find_z = |pred: &dyn Fn(&str) -> bool| {
+            find("diffusion_models", pred)
+                .or_else(|| find("unet", pred))
+                .or_else(|| find("Stable-diffusion", pred))
+        };
+        if self.models.zimage_turbo.is_none() {
+            self.models.zimage_turbo = find_z(&|n| zimage(n) && n.contains("turbo"));
+        }
+        if self.models.zimage_base.is_none() {
+            self.models.zimage_base = find_z(&|n| zimage(n) && !n.contains("turbo"));
+        }
+        if self.models.qwen3.is_none() {
+            let qwen = |n: &str| {
+                (n.contains("qwen_3_4b") || n.contains("qwen3_4b") || n.contains("qwen3-4b"))
+                    && !n.contains("vl")
+                    && n.ends_with(".safetensors")
+            };
+            self.models.qwen3 = find("text_encoders", &qwen)
+                .or_else(|| find("text_encoder", &qwen))
+                .or_else(|| find("clip", &qwen));
+        }
         let lora = models.join("Lora");
         if lora.is_dir() && !self.models.lora_dirs.contains(&lora) {
             self.models.lora_dirs.push(lora);
@@ -334,6 +410,9 @@ impl AppConfig {
             ("T5", &self.models.t5),
             ("CLIP-L", &self.models.clip_l),
             ("VAE", &self.models.vae),
+            ("Z-Image Turbo", &self.models.zimage_turbo),
+            ("Z-Image Base", &self.models.zimage_base),
+            ("Qwen3-4B (Z-Image)", &self.models.qwen3),
         ] {
             log.push(match p {
                 Some(p) => format!("{name}: {}", p.display()),
@@ -487,6 +566,9 @@ mod tests {
             ("text_encoder", "clip_l.safetensors"),
             ("VAE", "ae.safetensors"),
             ("Lora", "x.safetensors"),
+            ("diffusion_models", "z_image_turbo_bf16.safetensors"),
+            ("diffusion_models", "z_image_bf16.safetensors"),
+            ("text_encoders", "qwen_3_4b.safetensors"),
         ] {
             std::fs::create_dir_all(m.join(d)).unwrap();
             std::fs::write(m.join(d).join(f), b"").unwrap();
@@ -502,6 +584,43 @@ mod tests {
         assert!(c.models.clip_l.unwrap().ends_with("clip_l.safetensors"));
         assert!(c.models.vae.unwrap().ends_with("ae.safetensors"));
         assert_eq!(c.models.lora_dirs.len(), 1);
+        let name = |p: Option<PathBuf>| p.unwrap().file_name().unwrap().to_owned();
+        assert_eq!(
+            name(c.models.zimage_turbo),
+            "z_image_turbo_bf16.safetensors"
+        );
+        assert_eq!(name(c.models.zimage_base), "z_image_bf16.safetensors");
+        assert_eq!(name(c.models.qwen3), "qwen_3_4b.safetensors");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn switch_model_keeps_settings_per_model() {
+        use crate::params::ModelKind;
+        let mut c = AppConfig::default();
+        c.last_params.prompt = "ein Haus".into();
+        c.last_params.steps = 24;
+        c.last_params.distilled_cfg_scale = 2.8;
+        // Erstes Mal Z-Image: empfohlene Werte.
+        c.switch_model(ModelKind::ZImageTurbo);
+        assert_eq!(c.last_params.model, ModelKind::ZImageTurbo);
+        assert_eq!(c.last_params.steps, 8);
+        assert_eq!(c.last_params.cfg_scale, 1.0);
+        assert_eq!(c.last_params.prompt, "ein Haus");
+        c.last_params.steps = 10;
+        c.switch_model(ModelKind::ZImageBase);
+        assert_eq!(c.last_params.steps, 30);
+        assert_eq!(c.last_params.cfg_scale, 5.0);
+        // Übersteht Speichern und Laden.
+        let back: AppConfig = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(c, back);
+        let mut c = back;
+        // Zurück: die eigenen Werte, nicht die Vorgaben.
+        c.switch_model(ModelKind::Flux1Dev);
+        assert_eq!(c.last_params.steps, 24);
+        assert_eq!(c.last_params.distilled_cfg_scale, 2.8);
+        c.switch_model(ModelKind::ZImageTurbo);
+        assert_eq!(c.last_params.steps, 10);
+        assert_eq!(c.presets.len(), 3);
     }
 }

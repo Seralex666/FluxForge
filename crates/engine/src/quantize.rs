@@ -29,6 +29,19 @@ pub const FLUX_PREFIXES: &[&str] = &[
     "final_layer.",
 ];
 
+/// Tensoren des Z-Image-Transformers (Comfy-Einzeldatei-Namen).
+pub const ZIMAGE_PREFIXES: &[&str] = &[
+    "layers.",
+    "noise_refiner.",
+    "context_refiner.",
+    "x_embedder.",
+    "final_layer.",
+    "t_embedder.",
+    "cap_embedder.",
+    "x_pad_token",
+    "cap_pad_token",
+];
+
 /// Tensoren des T5-Encoders (Decoder-Teile in Komplettdateien werden ignoriert).
 pub const T5_PREFIXES: &[&str] = &["shared.", "encoder."];
 
@@ -55,7 +68,8 @@ pub fn ggml_type(q: FluxQuant) -> Option<GgmlDType> {
 /// Zieltyp je Tensor: große Matrizen im gewählten Format; Matrizen, deren
 /// Zeilenlänge nicht zum Block passt, als Q8_0; Vektoren (Bias, Norm) als F32.
 fn dtype_for(shape: &[usize], target: GgmlDType) -> GgmlDType {
-    if shape.len() < 2 {
+    // Vektoren und Kleinstmatrizen (z. B. die Pad-Token von Z-Image, 1 × 3840) unverändert.
+    if shape.len() < 2 || shape.iter().product::<usize>() < (1 << 16) {
         return GgmlDType::F32;
     }
     let cols = *shape.last().unwrap_or(&0);
@@ -204,6 +218,8 @@ mod tests {
         assert_eq!(dtype_for(&[3072], GgmlDType::Q6K), GgmlDType::F32);
         assert_eq!(dtype_for(&[9216, 3072], GgmlDType::Q6K), GgmlDType::Q6K);
         assert_eq!(dtype_for(&[3072, 64], GgmlDType::Q6K), GgmlDType::Q8_0);
-        assert_eq!(dtype_for(&[3, 10], GgmlDType::Q6K), GgmlDType::F16);
+        assert_eq!(dtype_for(&[3, 10], GgmlDType::Q6K), GgmlDType::F32);
+        assert_eq!(dtype_for(&[1, 3840], GgmlDType::Q6K), GgmlDType::F32);
+        assert_eq!(dtype_for(&[3072, 33], GgmlDType::Q6K), GgmlDType::F16);
     }
 }

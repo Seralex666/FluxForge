@@ -23,6 +23,7 @@ pub mod t5stream;
 pub mod text;
 pub mod vae;
 pub mod weights;
+pub mod zimage;
 
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Tensor};
@@ -30,7 +31,7 @@ use candle_nn::VarBuilder;
 use candle_transformers::models::flux;
 use candle_transformers::models::flux::WithForward;
 use fluxforge_core::config::{ModelPaths, PerformanceSettings, PreviewMethod, WeightDtype};
-use fluxforge_core::params::GenerationParams;
+use fluxforge_core::params::{GenerationParams, ModelKind};
 use fluxforge_core::{schedule, seed};
 use image::RgbImage;
 use rand::SeedableRng;
@@ -101,7 +102,46 @@ pub struct Control {
 enum FluxModel {
     Full(flux::model::Flux),
     Quantized(qflux::Flux),
+    ZImage(zimage::ZImage),
 }
+
+/// Gemeinsame Schnittstelle der quantisierten Transformer (FLUX, Z-Image): Schichten
+/// zwischen GPU und Arbeitsspeicher verteilen, Laufzeit-LoRAs.
+trait Offload {
+    fn offloaded_bytes(&self) -> usize;
+    fn weight_bytes(&self) -> usize;
+    fn rebalance(&mut self, want: usize) -> candle_core::Result<()>;
+    fn set_loras(&mut self, adapters: HashMap<String, qflux::LoraAdapter>) -> usize;
+    fn linear_dims(&self) -> HashMap<String, (usize, usize)>;
+    fn dtype(&self) -> DType;
+}
+
+macro_rules! impl_offload {
+    ($t:ty) => {
+        impl Offload for $t {
+            fn offloaded_bytes(&self) -> usize {
+                <$t>::offloaded_bytes(self)
+            }
+            fn weight_bytes(&self) -> usize {
+                <$t>::weight_bytes(self)
+            }
+            fn rebalance(&mut self, want: usize) -> candle_core::Result<()> {
+                <$t>::rebalance(self, want)
+            }
+            fn set_loras(&mut self, adapters: HashMap<String, qflux::LoraAdapter>) -> usize {
+                <$t>::set_loras(self, adapters)
+            }
+            fn linear_dims(&self) -> HashMap<String, (usize, usize)> {
+                <$t>::linear_dims(self)
+            }
+            fn dtype(&self) -> DType {
+                <$t>::dtype(self)
+            }
+        }
+    };
+}
+impl_offload!(qflux::Flux);
+impl_offload!(zimage::ZImage);
 
 impl FluxModel {
     #[allow(clippy::too_many_arguments)]
@@ -118,8 +158,39 @@ impl FluxModel {
         match self {
             Self::Full(m) => m.forward(img, img_ids, txt, txt_ids, t, y, Some(g)),
             Self::Quantized(m) => m.forward(img, img_ids, txt, txt_ids, t, y, Some(g)),
+            Self::ZImage(_) => candle_core::bail!("Z-Image mit FLUX-Eingaben aufgerufen"),
         }
     }
+
+    /// Quantisierter Transformer (verteilbar), sonst None.
+    fn offload(&self) -> Option<&dyn Offload> {
+        match self {
+            Self::Quantized(m) => Some(m),
+            Self::ZImage(m) => Some(m),
+            Self::Full(_) => None,
+        }
+    }
+
+    fn offload_mut(&mut self) -> Option<&mut dyn Offload> {
+        match self {
+            Self::Quantized(m) => Some(m),
+            Self::ZImage(m) => Some(m),
+            Self::Full(_) => None,
+        }
+    }
+}
+
+/// Denoiser für den Sampler: (x, σ) → x̂0.
+type Denoiser<'a> = dyn FnMut(&Tensor, f64) -> candle_core::Result<Tensor> + 'a;
+
+/// Text-Conditioning eines Auftrags (je nach Modell).
+enum Conds {
+    Flux {
+        pos: Conditioning,
+        neg: Option<Conditioning>,
+    },
+    /// Qwen3-Features (1, Tokens, 2560) auf der CPU.
+    ZImage { pos: Tensor, neg: Option<Tensor> },
 }
 
 struct LoadedFlux {
@@ -130,6 +201,8 @@ struct LoadedFlux {
     model: FluxModel,
     /// dtype, in dem das Modell Eingaben erwartet.
     in_dtype: DType,
+    /// Welches Modell (FLUX oder Z-Image).
+    kind: ModelKind,
 }
 
 struct LoadedText {
@@ -150,6 +223,10 @@ pub struct Engine {
     caption: Option<caption::Captioner>,
     /// Aufschlag auf die VAE-Schätzung (≥ 1), wächst nach Speicherfehlern der VAE.
     vae_scale: f64,
+    /// Text-Encoder von Z-Image (Qwen3-4B, Matrizen im Arbeitsspeicher) mit Schlüssel.
+    zenc: Option<(String, zimage::TextEncoder)>,
+    /// Qwen3-Features je Prompt (CPU).
+    zcond_cache: HashMap<String, Tensor>,
 }
 
 impl Engine {
@@ -177,6 +254,8 @@ impl Engine {
             cond_cache: HashMap::new(),
             caption: None,
             vae_scale: vae::START_SCALE,
+            zenc: None,
+            zcond_cache: HashMap::new(),
         })
     }
 
@@ -215,6 +294,10 @@ impl Engine {
             self.text = None;
             self.cond_cache.clear();
         }
+        if paths.qwen3 != self.paths.qwen3 || paths.qwen3_tokenizer != self.paths.qwen3_tokenizer {
+            self.zenc = None;
+            self.zcond_cache.clear();
+        }
         if paths.vae != self.paths.vae || perf.vae_on_cpu != self.perf.vae_on_cpu {
             self.vae = None;
         }
@@ -226,6 +309,7 @@ impl Engine {
     pub fn unload(&mut self) {
         self.flux = None;
         self.text = None;
+        self.zenc = None;
         self.vae = None;
         self.caption = None;
         gpu::release(&self.device);
@@ -361,16 +445,14 @@ impl Engine {
             return Ok(());
         }
         let t = Instant::now();
-        match self.flux.as_mut() {
-            Some(LoadedFlux {
-                model: FluxModel::Quantized(m),
-                ..
-            }) if m.weight_bytes() > m.offloaded_bytes() => {
+        let label = self.model_label();
+        match self.flux.as_mut().and_then(|f| f.model.offload_mut()) {
+            Some(m) if m.weight_bytes() > m.offloaded_bytes() => {
                 let cur = m.offloaded_bytes();
                 m.rebalance((cur + short + REBALANCE_SLACK / 2).min(m.weight_bytes()))?;
                 gpu::release(&dev);
                 emit(Event::Status(format!(
-                    "FLUX für die Bildbeschreibung teils in den Arbeitsspeicher ({:.1} s){}",
+                    "{label} für die Bildbeschreibung teils in den Arbeitsspeicher ({:.1} s){}",
                     t.elapsed().as_secs_f64(),
                     self.flux_note()
                 )));
@@ -380,10 +462,9 @@ impl Engine {
         if avail() < need && self.flux.is_some() {
             self.flux = None;
             gpu::release(&dev);
-            emit(Event::Status(
-                "FLUX für die Bildbeschreibung entladen (wird beim nächsten Bild neu geladen)"
-                    .into(),
-            ));
+            emit(Event::Status(format!(
+                "{label} für die Bildbeschreibung entladen (wird beim nächsten Bild neu geladen)"
+            )));
         }
         Ok(())
     }
@@ -393,37 +474,61 @@ impl Engine {
         // Das Bild-zu-Text-Modell braucht die GPU jetzt nicht: Platz für FLUX.
         self.caption_to_ram();
         let p = job.params.sanitized();
-        let flux_path = req(&self.paths.flux, "FLUX-Modell")?;
-
-        // ---- 1. Text-Conditioning ----
-        let te_loras: Vec<&LoraSpec> = job.loras.iter().filter(|l| l.te_weight != 0.0).collect();
-        let te_key = lora_key(&te_loras, |l| l.te_weight);
-        let pos = self.conditioning(&job.prompt, p.t5_max_tokens, &te_loras, &te_key, emit)?;
-        let neg = if p.uses_true_cfg() {
-            Some(self.conditioning(
-                &p.negative_prompt,
-                p.t5_max_tokens,
-                &te_loras,
-                &te_key,
-                emit,
-            )?)
-        } else {
-            None
-        };
-        if self.perf.offload_text_encoders && !self.perf.text_encoder_cpu && self.text.is_some() {
-            self.text = None;
-            gpu::release(&self.device);
-            emit(Event::Status(format!(
-                "Text-Encoder entladen{}",
-                self.vram_note()
-            )));
-        }
-
-        // ---- 2. VAE + FLUX laden (VAE zuerst: klein, und FLUX plant dann mit ihr) ----
-        self.ensure_vae(emit)?;
         let unet_loras: Vec<&LoraSpec> =
             job.loras.iter().filter(|l| l.unet_weight != 0.0).collect();
-        self.ensure_flux(&flux_path, &unet_loras, &p, emit)?;
+
+        let conds = if p.model.is_zimage() {
+            let path = req(self.paths.transformer(p.model), p.model.label())?;
+            // T5/CLIP auf der GPU belegen VRAM, den Z-Image braucht.
+            if self.text.is_some() && !self.perf.text_encoder_cpu {
+                self.text = None;
+                gpu::release(&self.device);
+            }
+            // ---- 1. Text (Qwen3-4B) ----
+            let pos = self.zconditioning(&job.prompt, emit)?;
+            let neg = if p.uses_true_cfg() {
+                Some(self.zconditioning(&p.negative_prompt, emit)?)
+            } else {
+                None
+            };
+            // ---- 2. VAE + Z-Image laden ----
+            self.ensure_vae(emit)?;
+            self.ensure_zimage(&path, &unet_loras, &p, emit)?;
+            Conds::ZImage { pos, neg }
+        } else {
+            let flux_path = req(&self.paths.flux, "FLUX-Modell")?;
+
+            // ---- 1. Text-Conditioning ----
+            let te_loras: Vec<&LoraSpec> =
+                job.loras.iter().filter(|l| l.te_weight != 0.0).collect();
+            let te_key = lora_key(&te_loras, |l| l.te_weight);
+            let pos = self.conditioning(&job.prompt, p.t5_max_tokens, &te_loras, &te_key, emit)?;
+            let neg = if p.uses_true_cfg() {
+                Some(self.conditioning(
+                    &p.negative_prompt,
+                    p.t5_max_tokens,
+                    &te_loras,
+                    &te_key,
+                    emit,
+                )?)
+            } else {
+                None
+            };
+            if self.perf.offload_text_encoders && !self.perf.text_encoder_cpu && self.text.is_some()
+            {
+                self.text = None;
+                gpu::release(&self.device);
+                emit(Event::Status(format!(
+                    "Text-Encoder entladen{}",
+                    self.vram_note()
+                )));
+            }
+
+            // ---- 2. VAE + FLUX laden (VAE zuerst: klein, und FLUX plant dann mit ihr) ----
+            self.ensure_vae(emit)?;
+            self.ensure_flux(&flux_path, &unet_loras, &p, emit)?;
+            Conds::Flux { pos, neg }
+        };
         // Reste früherer Aufträge (VAE, Vorschau) aus dem Speicherpool zurückgeben –
         // auf 12-GB-Karten entscheidet das zwischen ~5 s und ~80 s pro Schritt.
         gpu::release(&self.device);
@@ -461,16 +566,7 @@ impl Engine {
             let batch_seeds = &seeds[first..first + p.batch_size as usize];
             let mut retries = 0;
             let (latent, stopped) = loop {
-                match self.sample_batch(
-                    &p,
-                    &pos,
-                    neg.as_ref(),
-                    &sigmas,
-                    batch_seeds,
-                    first,
-                    ctl,
-                    emit,
-                ) {
+                match self.sample_batch(&p, &conds, &sigmas, batch_seeds, first, ctl, emit) {
                     Ok(r) => break r,
                     // Schätzung zu knapp: weitere Schichten auslagern und denselben Durchlauf
                     // wiederholen (gleiche Seeds → gleiches Bild). Die Reserve bleibt unangetastet.
@@ -481,9 +577,10 @@ impl Engine {
                             return Err(e);
                         }
                         emit(Event::Status(format!(
-                            "VRAM-Grenze erreicht – {} MB mehr von FLUX in den Arbeitsspeicher, \
+                            "VRAM-Grenze erreicht – {} MB mehr von {} in den Arbeitsspeicher, \
                              Durchlauf wird wiederholt{}",
                             more >> 20,
+                            self.model_label(),
                             self.vram_note()
                         )));
                     }
@@ -634,7 +731,8 @@ impl Engine {
             } else {
                 weights::PatchedSafetensors::open(path, FLUX_PROBE)?.names()
             };
-            patches = lora_patches(&names, loras, emit)?;
+            let mapper = lora::KeyMapper::for_flux(names.iter().cloned());
+            patches = lora_patches(&mapper, "FLUX", loras, emit)?;
         }
         let to_merge = lora::needs_merge(&patches);
         if runtime && !to_merge.is_empty() {
@@ -703,6 +801,7 @@ impl Engine {
                 },
                 model,
                 in_dtype,
+                kind: ModelKind::Flux1Dev,
             });
             emit(Event::Status(format!(
                 "FLUX geladen in {:.1} s{}{}",
@@ -717,6 +816,228 @@ impl Engine {
         Ok(())
     }
 
+    /// Rechen-dtype für Z-Image: bf16 auf der GPU (f16 läuft bei Z-Image über), f32 auf der CPU.
+    fn zdtype(&self) -> DType {
+        match self.quant_dtype() {
+            DType::F16 => DType::BF16,
+            d => d,
+        }
+    }
+
+    /// `tokenizer.json` für Qwen3: eingestellt, neben dem Text-Encoder, im diffusers-Ordner
+    /// (`tokenizer/` neben `text_encoder/`) oder vom Bild-zu-Text-Modell (gleiches Vokabular).
+    fn qwen3_tokenizer(&self, enc: &Path) -> Result<PathBuf> {
+        if let Some(t) = &self.paths.qwen3_tokenizer {
+            anyhow::ensure!(
+                t.is_file(),
+                "Qwen3-Tokenizer nicht gefunden: {}",
+                t.display()
+            );
+            return Ok(t.clone());
+        }
+        let dir = if enc.is_dir() {
+            Some(enc.to_path_buf())
+        } else {
+            enc.parent().map(Path::to_path_buf)
+        };
+        let mut cands = Vec::new();
+        if let Some(d) = &dir {
+            cands.push(d.join("tokenizer.json"));
+            cands.push(d.join("qwen3_tokenizer.json"));
+            if let Some(up) = d.parent() {
+                cands.push(up.join("tokenizer").join("tokenizer.json"));
+            }
+        }
+        let home = fluxforge_core::config::app_home().join("models");
+        cands.push(home.join("qwen3_tokenizer").join("tokenizer.json"));
+        cands.push(
+            home.join("z-image")
+                .join("tokenizer")
+                .join("tokenizer.json"),
+        );
+        let caption = self
+            .paths
+            .caption_model
+            .clone()
+            .or_else(fluxforge_core::config::find_caption_model);
+        if let Some(c) = caption {
+            cands.push(c.join("tokenizer.json"));
+        }
+        cands.into_iter().find(|p| p.is_file()).with_context(|| {
+            format!(
+                "tokenizer.json für Qwen3 nicht gefunden (neben {} oder in models\\qwen3_tokenizer)",
+                enc.display()
+            )
+        })
+    }
+
+    /// Qwen3-Features für Z-Image (1, Tokens, 2560) auf der CPU, mit Cache je Prompt.
+    fn zconditioning(&mut self, prompt: &str, emit: &mut dyn FnMut(Event)) -> Result<Tensor> {
+        if let Some(c) = self.zcond_cache.get(prompt) {
+            return Ok(c.clone());
+        }
+        let enc = match &self.paths.qwen3 {
+            Some(p) if p.exists() => p.clone(),
+            Some(p) => anyhow::bail!("Qwen3-4B Text-Encoder nicht gefunden: {}", p.display()),
+            None => anyhow::bail!(
+                "Qwen3-4B Text-Encoder für Z-Image: kein Pfad gesetzt (Einstellungen → Modelle)"
+            ),
+        };
+        let tok = self.qwen3_tokenizer(&enc)?;
+        let key = format!("{}|{}|{:?}", enc.display(), tok.display(), self.zdtype());
+        if self.zenc.as_ref().map(|(k, _)| k != &key).unwrap_or(true) {
+            self.zenc = None;
+            emit(Event::Status(
+                "Lade Text-Encoder Qwen3-4B (Q8 im Arbeitsspeicher, einmalig)…".into(),
+            ));
+            let t = Instant::now();
+            let e = zimage::TextEncoder::load(&enc, &tok, &self.device, self.zdtype())?;
+            emit(Event::Status(format!(
+                "Text-Encoder geladen in {:.1} s ({:.1} GB Arbeitsspeicher)",
+                t.elapsed().as_secs_f64(),
+                gb(e.bytes())
+            )));
+            self.zenc = Some((key, e));
+        }
+        let (_, e) = self.zenc.as_ref().expect("gerade geladen");
+        emit(Event::Status("Encodiere Prompt…".into()));
+        let t = Instant::now();
+        let c = e.encode(prompt)?.to_device(&Device::Cpu)?;
+        gpu::release(&self.device);
+        emit(Event::Status(format!(
+            "Prompt encodiert in {:.1} s ({} Tokens)",
+            t.elapsed().as_secs_f64(),
+            c.dim(1)?
+        )));
+        if self.zcond_cache.len() > 16 {
+            self.zcond_cache.clear();
+        }
+        self.zcond_cache.insert(prompt.to_string(), c.clone());
+        Ok(c)
+    }
+
+    /// Z-Image passend zu Datei, Quantisierung und LoRA-Set bereitstellen. Wie FLUX:
+    /// einmalig als GGUF in den Cache quantisieren (Q8, wenn „aus“ gewählt ist – bf16 passt
+    /// nicht in 12 GB), LoRAs zur Laufzeit.
+    fn ensure_zimage(
+        &mut self,
+        path: &Path,
+        loras: &[&LoraSpec],
+        p: &GenerationParams,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<()> {
+        let lkey = lora_key(loras, |l| l.unet_weight);
+        let q = quantize::ggml_type(self.perf.flux_quant)
+            .unwrap_or(candle_core::quantized::GgmlDType::Q8_0);
+        let key = format!("zimage|{}|{:?}|{q:?}", path.display(), self.zdtype());
+        if let Some(f) = &self.flux {
+            if f.key == key && f.lora_key == lkey {
+                return Ok(());
+            }
+        }
+        let gguf_in = is_gguf(path);
+        let label = p.model.label();
+        let mut patches = HashMap::new();
+        if !loras.is_empty() {
+            // Namen und Breite (aus x_pad_token: (1, dim)) des Basismodells.
+            let (names, dim): (Vec<String>, Option<usize>) = if gguf_in {
+                let infos = qflux::gguf_tensor_infos(path)
+                    .with_context(|| format!("GGUF lesen: {}", path.display()))?;
+                let dim = infos
+                    .iter()
+                    .find(|(n, _, _)| n == "x_pad_token")
+                    .and_then(|(_, s, _)| s.iter().copied().max());
+                (infos.into_iter().map(|(n, _, _)| n).collect(), dim)
+            } else {
+                let st = zimage_safetensors(path)?;
+                let dim = st.shape_of("x_pad_token").and_then(|s| s.into_iter().max());
+                (st.names(), dim)
+            };
+            let mapper = lora::KeyMapper::for_zimage(names, dim.unwrap_or(3840));
+            patches = lora_patches(&mapper, label, loras, emit)?;
+            let skip = lora::needs_merge(&patches);
+            if !skip.is_empty() {
+                emit(Event::Status(format!(
+                    "⚠ {} LoRA-Teile (Voll-Differenzen/Bias) gehen bei Z-Image noch nicht – übersprungen",
+                    skip.len()
+                )));
+                lora::without_targets(&mut patches, &skip);
+            }
+        }
+        if self.flux.as_ref().map(|f| f.key != key).unwrap_or(true) {
+            self.flux = None;
+            gpu::release(&self.device);
+            let file = if gguf_in {
+                path.to_path_buf()
+            } else {
+                zimage_safetensors(path)?; // verständliche Fehlermeldung bei falscher Datei
+                self.quantized_file_for(
+                    path,
+                    ZIMAGE_PROBE,
+                    quantize::ZIMAGE_PREFIXES,
+                    label,
+                    None,
+                    q,
+                    emit,
+                )?
+            };
+            emit(Event::Status(format!("Lade {label}: {}", file_name(path))));
+            let t = Instant::now();
+            let extra = adapter_estimate(&patches, self.zdtype());
+            let m = self.load_zimage(&file, activation_bytes(p) + extra, label, emit)?;
+            self.flux = Some(LoadedFlux {
+                key,
+                lora_key: String::new(),
+                model: FluxModel::ZImage(m),
+                in_dtype: DType::F32,
+                kind: p.model,
+            });
+            emit(Event::Status(format!(
+                "{label} geladen in {:.1} s{}{}",
+                t.elapsed().as_secs_f64(),
+                self.flux_note(),
+                self.vram_note()
+            )));
+        } else if let Some(f) = self.flux.as_mut() {
+            // Gleiche Datei: Turbo und Base teilen sich nichts, aber die Anzeige soll stimmen.
+            f.kind = p.model;
+        }
+        self.set_runtime_loras(&patches, &lkey, p, emit)
+    }
+
+    /// Z-Image aus einer GGUF-Datei laden; so viele Hauptschichten im Arbeitsspeicher, dass
+    /// danach `need` Bytes unter der VRAM-Grenze frei bleiben.
+    fn load_zimage(
+        &self,
+        file: &Path,
+        need: usize,
+        label: &str,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<zimage::ZImage> {
+        let infos = qflux::gguf_tensor_infos(file)
+            .with_context(|| format!("GGUF lesen: {}", file.display()))?;
+        let cfg = zimage::Config::from_infos(&infos)?;
+        let total: usize = infos.iter().map(|(_, _, b)| *b).sum();
+        let want = gpu::available(&self.device)
+            .map(|avail| (total + need).saturating_sub(avail))
+            .unwrap_or(0);
+        let set = qflux::offload_set(qflux::linear_weight_sizes(&infos), want);
+        if want > 0 {
+            emit(Event::Status(format!(
+                "VRAM-Reserve: {:.1} GB von {label} bleiben im Arbeitsspeicher",
+                gb(want)
+            )));
+        }
+        let on_cpu = |n: &str| {
+            n.strip_suffix(".weight")
+                .map(|s| set.contains(s))
+                .unwrap_or(false)
+        };
+        let vb = qflux::Weights::from_gguf(file, &self.device, &on_cpu)
+            .with_context(|| format!("GGUF laden: {}", file.display()))?;
+        Ok(zimage::ZImage::new(&cfg, self.zdtype(), vb)?)
+    }
+
     /// Laufzeit-LoRAs am geladenen (quantisierten) FLUX austauschen.
     fn set_runtime_loras(
         &mut self,
@@ -727,11 +1048,12 @@ impl Engine {
     ) -> Result<()> {
         let dev = self.device.clone();
         let Some(LoadedFlux {
-            model: FluxModel::Quantized(m),
-            lora_key,
-            ..
+            model, lora_key, ..
         }) = self.flux.as_mut()
         else {
+            return Ok(());
+        };
+        let Some(m) = model.offload_mut() else {
             return Ok(());
         };
         if lora_key.as_str() == lkey {
@@ -761,11 +1083,12 @@ impl Engine {
         // Erst Platz schaffen (ggf. Schichten auslagern), dann die Adapter hochladen.
         self.fit_vram(p, bytes, emit)?;
         let Some(LoadedFlux {
-            model: FluxModel::Quantized(m),
-            lora_key,
-            ..
+            model, lora_key, ..
         }) = self.flux.as_mut()
         else {
+            return Ok(());
+        };
+        let Some(m) = model.offload_mut() else {
             return Ok(());
         };
         let mut on_dev = HashMap::with_capacity(adapters.len());
@@ -796,6 +1119,28 @@ impl Engine {
         q: candle_core::quantized::GgmlDType,
         emit: &mut dyn FnMut(Event),
     ) -> Result<PathBuf> {
+        self.quantized_file_for(
+            path,
+            FLUX_PROBE,
+            quantize::FLUX_PREFIXES,
+            "FLUX",
+            merge,
+            q,
+            emit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn quantized_file_for(
+        &self,
+        path: &Path,
+        probe: &str,
+        prefixes: &[&str],
+        label: &str,
+        merge: Option<(&HashMap<String, Vec<lora::Patch>>, &String)>,
+        q: candle_core::quantized::GgmlDType,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<PathBuf> {
         let cache_dir = self.cache_dir();
         let lkey = merge.map(|(_, k)| k.as_str()).unwrap_or("");
         let file = quantize::cache_file(&cache_dir, path, lkey, q);
@@ -806,14 +1151,14 @@ impl Engine {
             }
             return Ok(file);
         }
-        let mut st = weights::PatchedSafetensors::open(path, FLUX_PROBE)?;
+        let mut st = weights::PatchedSafetensors::open(path, probe)?;
         if let Some((patches, _)) = merge {
             st.set_patches(patches.clone());
         }
         emit(Event::Status(format!(
-            "Quantisiere FLUX nach {q:?} (einmalig für dieses Modell)…"
+            "Quantisiere {label} nach {q:?} (einmalig für dieses Modell)…"
         )));
-        quantize_with_progress(&st, quantize::FLUX_PREFIXES, q, &file, "FLUX", emit)?;
+        quantize_with_progress(&st, prefixes, q, &file, label, emit)?;
         quantize::prune_cache(&cache_dir, self.perf.cache_keep);
         Ok(file)
     }
@@ -866,11 +1211,8 @@ impl Engine {
         let Some(avail) = gpu::available(&dev) else {
             return Ok(());
         };
-        let Some(LoadedFlux {
-            model: FluxModel::Quantized(m),
-            ..
-        }) = self.flux.as_mut()
-        else {
+        let label = self.model_label();
+        let Some(m) = self.flux.as_mut().and_then(|f| f.model.offload_mut()) else {
             return Ok(());
         };
         let need = activation_bytes(p) + extra;
@@ -891,7 +1233,7 @@ impl Engine {
         // Pool, Treiber). Reicht der Platz dann nicht mehr, wieder etwas auslagern.
         let after = gpu::available(&dev).unwrap_or(usize::MAX);
         log::info!(
-            "FLUX verteilen: Platz vorher {} MB, nötig {} MB, ausgelagert {} → {} MB, Platz \
+            "{label} verteilen: Platz vorher {} MB, nötig {} MB, ausgelagert {} → {} MB, Platz \
              nachher {} MB",
             avail >> 20,
             need >> 20,
@@ -903,14 +1245,14 @@ impl Engine {
             m.rebalance(m.offloaded_bytes() + (need + REBALANCE_SLACK / 2 - after))?;
             gpu::release(&dev);
             log::warn!(
-                "FLUX verteilen: Platz {} MB < nötig {} MB – {} MB im Arbeitsspeicher",
+                "{label} verteilen: Platz {} MB < nötig {} MB – {} MB im Arbeitsspeicher",
                 after >> 20,
                 need >> 20,
                 m.offloaded_bytes() >> 20
             );
         }
         emit(Event::Status(format!(
-            "FLUX neu verteilt in {:.1} s{}{}",
+            "{label} neu verteilt in {:.1} s{}{}",
             t.elapsed().as_secs_f64(),
             self.flux_note(),
             self.vram_note()
@@ -922,11 +1264,7 @@ impl Engine {
     fn offload_more(&mut self, bytes: usize) -> Result<bool> {
         let dev = self.device.clone();
         gpu::release(&dev);
-        let Some(LoadedFlux {
-            model: FluxModel::Quantized(m),
-            ..
-        }) = self.flux.as_mut()
-        else {
+        let Some(m) = self.flux.as_mut().and_then(|f| f.model.offload_mut()) else {
             return Ok(false);
         };
         let cur = m.offloaded_bytes();
@@ -940,25 +1278,28 @@ impl Engine {
 
     /// „ · FLUX 9,1 GB GPU + 0,7 GB RAM“ (leer, wenn nichts ausgelagert ist).
     fn flux_note(&self) -> String {
-        match &self.flux {
-            Some(LoadedFlux {
-                model: FluxModel::Quantized(m),
-                ..
-            }) => {
+        match self.flux.as_ref().and_then(|f| f.model.offload()) {
+            Some(m) => {
                 let off = m.offloaded_bytes();
                 if off == 0 {
                     String::new()
                 } else {
                     format!(
-                        " · FLUX {:.1} GB GPU + {:.1} GB Arbeitsspeicher",
+                        " · {} {:.1} GB GPU + {:.1} GB Arbeitsspeicher",
+                        self.model_label(),
                         gb(m.weight_bytes() - off),
                         gb(off)
                     )
                     .replace('.', ",")
                 }
             }
-            _ => String::new(),
+            None => String::new(),
         }
+    }
+
+    /// Name des geladenen Bildmodells für Meldungen.
+    fn model_label(&self) -> &'static str {
+        self.flux.as_ref().map(|f| f.kind.label()).unwrap_or("FLUX")
     }
 
     /// T5 einmalig als Q8_0-GGUF in den Cache schreiben (Unterordner `text`) und den Pfad liefern.
@@ -1026,8 +1367,7 @@ impl Engine {
     fn sample_batch(
         &self,
         p: &GenerationParams,
-        pos: &Conditioning,
-        neg: Option<&Conditioning>,
+        conds: &Conds,
         sigmas: &[f64],
         seeds: &[u64],
         first_image: usize,
@@ -1044,19 +1384,6 @@ impl Engine {
         let noise = seeded_noise(seeds, lh, lw, 0)?.to_device(dev)?;
         let x = (noise * sigmas[0])?;
 
-        let ids = img_ids(lh, lw, b, dev)?;
-        let in_dt = flux.in_dtype;
-        let prep = |c: &Conditioning| -> Result<(Tensor, Tensor, Tensor)> {
-            // Conditioning kann von der CPU kommen (Text-Encoder im Arbeitsspeicher).
-            let txt = c.t5.to_device(dev)?.to_dtype(in_dt)?.repeat((b, 1, 1))?;
-            let txt_ids = Tensor::zeros((b, txt.dim(1)?, 3), in_dt, dev)?;
-            let vec = c.pooled.to_device(dev)?.to_dtype(in_dt)?.repeat((b, 1))?;
-            Ok((txt, txt_ids, vec))
-        };
-        let (txt, txt_ids, vec) = prep(pos)?;
-        let neg_in = neg.map(prep).transpose()?;
-        let img_ids = ids.to_dtype(in_dt)?;
-        let guidance = Tensor::full(p.distilled_cfg_scale, b, dev)?.to_dtype(in_dt)?;
         let cfg = p.cfg_scale as f64;
         // Echte CFG nur in den ersten `cfg_steps` Schritten: σ fällt monoton, also
         // reicht ein Schwellwert (der σ des letzten Schritts mit CFG).
@@ -1065,23 +1392,58 @@ impl Engine {
             k => sigmas.get(k - 1).copied().unwrap_or(0.0) * (1.0 - 1e-6),
         };
 
-        let mut denoise = |x: &Tensor, sigma: f64| -> candle_core::Result<Tensor> {
-            let packed = pack(x)?.to_dtype(in_dt)?;
-            let t = Tensor::full(sigma as f32, b, dev)?.to_dtype(in_dt)?;
-            let mut v = flux
-                .model
-                .forward(&packed, &img_ids, &txt, &txt_ids, &t, &vec, &guidance)?
-                .to_dtype(DType::F32)?;
-            if let Some((ntxt, ntxt_ids, nvec)) = neg_in.as_ref().filter(|_| sigma >= cfg_sigma_min)
-            {
-                let vn = flux
-                    .model
-                    .forward(&packed, &img_ids, ntxt, ntxt_ids, &t, nvec, &guidance)?
-                    .to_dtype(DType::F32)?;
-                v = (&vn + ((v - &vn)? * cfg)?)?;
+        let mut denoise: Box<Denoiser<'_>> = match (conds, &flux.model) {
+            (Conds::ZImage { pos, neg }, FluxModel::ZImage(m)) => {
+                let zdt = m.dtype();
+                let prep = |c: &Tensor| -> Result<Tensor> {
+                    Ok(c.to_device(dev)?.to_dtype(zdt)?.repeat((b, 1, 1))?)
+                };
+                let cap = prep(pos)?;
+                let ncap = neg.as_ref().map(prep).transpose()?;
+                Box::new(move |x: &Tensor, sigma: f64| {
+                    // Modellzeit t = 1 − σ; Ausgabe = −v, also x̂0 = x − σ·v = x + σ·out.
+                    let t = Tensor::full((1.0 - sigma) as f32, b, dev)?;
+                    let mut out = m.forward(x, &t, &cap)?;
+                    if let Some(nc) = ncap.as_ref().filter(|_| sigma >= cfg_sigma_min) {
+                        let on = m.forward(x, &t, nc)?;
+                        out = (&on + ((out - &on)? * cfg)?)?;
+                    }
+                    x + (out * sigma)?
+                })
             }
-            let v = flux::sampling::unpack(&v, h, w)?;
-            x - (v * sigma)?
+            (Conds::Flux { pos, neg }, model) => {
+                let ids = img_ids(lh, lw, b, dev)?;
+                let in_dt = flux.in_dtype;
+                let prep = |c: &Conditioning| -> Result<(Tensor, Tensor, Tensor)> {
+                    // Conditioning kann von der CPU kommen (Text-Encoder im Arbeitsspeicher).
+                    let txt = c.t5.to_device(dev)?.to_dtype(in_dt)?.repeat((b, 1, 1))?;
+                    let txt_ids = Tensor::zeros((b, txt.dim(1)?, 3), in_dt, dev)?;
+                    let vec = c.pooled.to_device(dev)?.to_dtype(in_dt)?.repeat((b, 1))?;
+                    Ok((txt, txt_ids, vec))
+                };
+                let (txt, txt_ids, vec) = prep(pos)?;
+                let neg_in = neg.as_ref().map(prep).transpose()?;
+                let img_ids = ids.to_dtype(in_dt)?;
+                let guidance = Tensor::full(p.distilled_cfg_scale, b, dev)?.to_dtype(in_dt)?;
+                Box::new(move |x: &Tensor, sigma: f64| {
+                    let packed = pack(x)?.to_dtype(in_dt)?;
+                    let t = Tensor::full(sigma as f32, b, dev)?.to_dtype(in_dt)?;
+                    let mut v = model
+                        .forward(&packed, &img_ids, &txt, &txt_ids, &t, &vec, &guidance)?
+                        .to_dtype(DType::F32)?;
+                    if let Some((ntxt, ntxt_ids, nvec)) =
+                        neg_in.as_ref().filter(|_| sigma >= cfg_sigma_min)
+                    {
+                        let vn = model
+                            .forward(&packed, &img_ids, ntxt, ntxt_ids, &t, nvec, &guidance)?
+                            .to_dtype(DType::F32)?;
+                        v = (&vn + ((v - &vn)? * cfg)?)?;
+                    }
+                    let v = flux::sampling::unpack(&v, h, w)?;
+                    x - (v * sigma)?
+                })
+            }
+            _ => anyhow::bail!("geladenes Modell passt nicht zum Auftrag"),
         };
 
         let mut rng_step = 1u64;
@@ -1189,13 +1551,8 @@ impl Engine {
         let plan = match gpu::available_fresh(&vdev) {
             None => vae::Plan::whole(lh, lw, vdt),
             Some(avail) => {
-                let flux = match self.flux.as_mut() {
-                    Some(LoadedFlux {
-                        model: FluxModel::Quantized(m),
-                        ..
-                    }) => Some(m),
-                    _ => None,
-                };
+                let label = self.model_label();
+                let flux = self.flux.as_mut().and_then(|f| f.model.offload_mut());
                 let lendable = flux
                     .as_ref()
                     .map(|m| (m.weight_bytes() - m.offloaded_bytes()).min(vae::MAX_LEND))
@@ -1220,7 +1577,7 @@ impl Engine {
                         );
                     }
                     log::info!(
-                        "VAE: {} MB von FLUX kurz in den Arbeitsspeicher ({:.1} s) für {}",
+                        "VAE: {} MB von {label} kurz in den Arbeitsspeicher ({:.1} s) für {}",
                         (m.offloaded_bytes() - cur) >> 20,
                         t.elapsed().as_secs_f64(),
                         plan.describe()
@@ -1249,11 +1606,7 @@ impl Engine {
         gpu::release(&dev);
         let secs = t.elapsed().as_secs_f64();
         if let Some(cur) = restore {
-            if let Some(LoadedFlux {
-                model: FluxModel::Quantized(m),
-                ..
-            }) = self.flux.as_mut()
-            {
+            if let Some(m) = self.flux.as_mut().and_then(|f| f.model.offload_mut()) {
                 let t = Instant::now();
                 m.rebalance(cur)?;
                 gpu::release(&dev);
@@ -1309,6 +1662,26 @@ const LOW_VRAM: usize = 384 << 20;
 
 /// Probe-Tensor zum Erkennen des FLUX-Präfixes in safetensors-Dateien.
 const FLUX_PROBE: &str = "double_blocks.0.img_attn.qkv.weight";
+/// Probe-Tensor für Z-Image (Comfy-Einzeldatei).
+const ZIMAGE_PROBE: &str = "layers.0.attention.qkv.weight";
+
+/// Z-Image-safetensors öffnen – mit verständlicher Meldung für das diffusers-Format.
+fn zimage_safetensors(path: &Path) -> Result<weights::PatchedSafetensors> {
+    match weights::PatchedSafetensors::open(path, ZIMAGE_PROBE) {
+        Ok(st) => Ok(st),
+        Err(e) => {
+            if weights::PatchedSafetensors::open(path, "layers.0.attention.to_q.weight").is_ok() {
+                anyhow::bail!(
+                    "{}: Z-Image im diffusers-Format (to_q/to_k/to_v getrennt) wird noch nicht \
+                     unterstützt – bitte die Comfy-Einzeldatei nehmen (z. B. \
+                     z_image_turbo_bf16.safetensors) oder ein GGUF",
+                    path.display()
+                )
+            }
+            Err(e)
+        }
+    }
+}
 
 /// Geschätzter Aktivierungsbedarf pro Token und Bild (bf16, Flash-Attention, Zeilenblöcke)
 /// plus fester Anteil (cuBLAS, RoPE-Tabellen, Verschnitt im Pool). Bewusst großzügig;
@@ -1325,7 +1698,13 @@ const OOM_STEP: usize = 512 << 20;
 /// ungenutzt), daher je weiteres Bild ein Fünftel mehr.
 fn activation_bytes(p: &GenerationParams) -> usize {
     let tokens = (p.width as usize / 16) * (p.height as usize / 16) + p.t5_max_tokens;
-    let per_image = tokens * ACT_PER_TOKEN;
+    let per_token = if p.model.is_zimage() {
+        // 3840 statt 3072 breit, FFN 10240 (gemessen wird nachgesteuert).
+        ACT_PER_TOKEN / 4 * 5
+    } else {
+        ACT_PER_TOKEN
+    };
+    let per_image = tokens * per_token;
     let b = p.batch_size.max(1) as usize;
     b * per_image + (b - 1) * per_image / 5 + ACT_BASE
 }
@@ -1362,11 +1741,11 @@ fn adapter_estimate(patches: &HashMap<String, Vec<lora::Patch>>, dt: DType) -> u
 
 /// LoRA-Dateien laden und den Modell-Tensornamen zuordnen (CLIP-Teile werden ignoriert).
 fn lora_patches(
-    model_names: &[String],
+    mapper: &lora::KeyMapper,
+    model: &str,
     loras: &[&LoraSpec],
     emit: &mut dyn FnMut(Event),
 ) -> Result<HashMap<String, Vec<lora::Patch>>> {
-    let mapper = lora::KeyMapper::for_flux(model_names.iter().cloned());
     let mut patches = HashMap::new();
     for l in loras {
         emit(Event::Status(format!(
@@ -1376,7 +1755,7 @@ fn lora_patches(
         let lf =
             lora::LoraFile::load(&l.path).with_context(|| format!("LoRA {}", l.path.display()))?;
         let mut used = HashSet::new();
-        let r = lora::build_patches(&lf, &mapper, l.unet_weight, &mut patches, &mut used);
+        let r = lora::build_patches(&lf, mapper, l.unet_weight, &mut patches, &mut used);
         // CLIP-Schlüssel nicht als „fehlend“ melden.
         let missing: Vec<String> = lora::unmatched(&lf, &used)
             .into_iter()
@@ -1384,7 +1763,7 @@ fn lora_patches(
             .collect();
         if r.matched == 0 {
             emit(Event::Status(format!(
-                "⚠ LoRA {} passt nicht zu FLUX (0 Gewichte erkannt)",
+                "⚠ LoRA {} passt nicht zu {model} (0 Gewichte erkannt)",
                 l.name
             )));
         } else if !missing.is_empty() {
@@ -1977,6 +2356,224 @@ mod e2e {
         );
         assert!(err < 0.03, "GPU-LoRA weicht ab: {err} (Wirkung {effect})");
         eprintln!("GPU-LoRA: Abweichung {err:.4}, Wirkung {effect:.4}");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
+
+/// Z-Image einmal komplett durch `Engine::run` (CPU): winziger Transformer aus der
+/// Referenz-Datei, winziger Qwen3-Encoder mit eigenem Tokenizer, zufällige FLUX-VAE.
+/// Prüft Quantisieren in den Cache, Laden, Text-Encoding, CFG, Laufzeit-LoRA, VAE.
+#[cfg(test)]
+mod zimage_e2e {
+    use super::*;
+    use candle_nn::VarMap;
+    use fluxforge_core::config::{FluxQuant, PerformanceSettings};
+
+    fn tiny_encoder(dir: &Path, hidden: usize) -> anyhow::Result<()> {
+        use tokenizers::models::wordlevel::WordLevel;
+        use tokenizers::pre_tokenizers::whitespace::Whitespace;
+        use tokenizers::{AddedToken, Tokenizer};
+        std::fs::create_dir_all(dir)?;
+        let words = [
+            "[UNK]",
+            "user",
+            "assistant",
+            "a",
+            "red",
+            "cat",
+            "blurry",
+            "dog",
+        ];
+        let vocab: std::collections::HashMap<String, u32> = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.to_string(), i as u32))
+            .collect();
+        let wl = WordLevel::builder()
+            .vocab(vocab.into_iter().collect())
+            .unk_token("[UNK]".into())
+            .build()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut tok = Tokenizer::new(wl);
+        tok.with_pre_tokenizer(Some(Whitespace {}));
+        tok.add_special_tokens(&[
+            AddedToken::from("<|im_start|>", true),
+            AddedToken::from("<|im_end|>", true),
+        ]);
+        tok.save(dir.join("tokenizer.json"), false)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let cfg = format!(
+            r#"{{"hidden_size": {hidden}, "intermediate_size": 64, "num_hidden_layers": 3,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+            "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "vocab_size": 16,
+            "tie_word_embeddings": true}}"#
+        );
+        std::fs::write(dir.join("config.json"), cfg)?;
+        let dev = Device::Cpu;
+        let mut w = HashMap::new();
+        let mut add = |n: String, shape: &[usize], s: f64, off: f64| -> anyhow::Result<()> {
+            w.insert(n, ((Tensor::randn(0f32, 1., shape, &dev)? * s)? + off)?);
+            Ok(())
+        };
+        add("model.embed_tokens.weight".into(), &[16, hidden], 1.0, 0.0)?;
+        add("model.norm.weight".into(), &[hidden], 0.1, 1.0)?;
+        for i in 0..3 {
+            let l = format!("model.layers.{i}");
+            add(format!("{l}.input_layernorm.weight"), &[hidden], 0.1, 1.0)?;
+            add(
+                format!("{l}.post_attention_layernorm.weight"),
+                &[hidden],
+                0.1,
+                1.0,
+            )?;
+            add(
+                format!("{l}.self_attn.q_proj.weight"),
+                &[64, hidden],
+                0.1,
+                0.0,
+            )?;
+            add(
+                format!("{l}.self_attn.k_proj.weight"),
+                &[32, hidden],
+                0.1,
+                0.0,
+            )?;
+            add(
+                format!("{l}.self_attn.v_proj.weight"),
+                &[32, hidden],
+                0.1,
+                0.0,
+            )?;
+            add(
+                format!("{l}.self_attn.o_proj.weight"),
+                &[hidden, 64],
+                0.1,
+                0.0,
+            )?;
+            add(format!("{l}.self_attn.q_norm.weight"), &[16], 0.1, 1.0)?;
+            add(format!("{l}.self_attn.k_norm.weight"), &[16], 0.1, 1.0)?;
+            add(format!("{l}.mlp.gate_proj.weight"), &[64, hidden], 0.1, 0.0)?;
+            add(format!("{l}.mlp.up_proj.weight"), &[64, hidden], 0.1, 0.0)?;
+            add(format!("{l}.mlp.down_proj.weight"), &[hidden, 64], 0.1, 0.0)?;
+        }
+        candle_core::safetensors::save(&w, dir.join("model.safetensors"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn tiny_zimage_runs_through_engine() -> anyhow::Result<()> {
+        let dev = Device::Cpu;
+        let dir = std::env::temp_dir().join(format!("ff_zimage_e2e_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+
+        // Transformer wie eine Comfy-Einzeldatei (mit Präfix), ohne die Testdaten.
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/zimage_tiny.safetensors"
+        );
+        let t: HashMap<String, Tensor> = candle_core::safetensors::load(fixture, &dev)?
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with("test."))
+            .map(|(k, v)| (format!("model.diffusion_model.{k}"), v))
+            .collect();
+        let model = dir.join("z_image_tiny.safetensors");
+        candle_core::safetensors::save(&t, &model)?;
+
+        // Text-Encoder (Breite = cap_feat_dim des Testmodells) als diffusers-Ordner.
+        let enc = dir.join("text_encoder");
+        tiny_encoder(&enc, 48)?;
+
+        // Zufällige FLUX-VAE in voller Größe (Z-Image nutzt dieselbe).
+        let vm = VarMap::new();
+        let _ = flux::autoencoder::AutoEncoder::new(
+            &flux::autoencoder::Config::dev(),
+            VarBuilder::from_varmap(&vm, DType::F32, &dev),
+        )?;
+        let vae: HashMap<String, Tensor> = vm
+            .data()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lock"))?
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_tensor().clone()))
+            .collect();
+        let vae_path = dir.join("ae.safetensors");
+        candle_core::safetensors::save(&vae, &vae_path)?;
+
+        // LoRA im ai-toolkit-Format auf q und k der ersten Hauptschicht.
+        let mut lt = HashMap::new();
+        for n in ["to_q", "to_k"] {
+            let s = format!("diffusion_model.layers.0.attention.{n}");
+            lt.insert(
+                format!("{s}.lora_A.weight"),
+                Tensor::randn(0f32, 0.1, (4, 64), &dev)?,
+            );
+            lt.insert(
+                format!("{s}.lora_B.weight"),
+                Tensor::randn(0f32, 0.1, (64, 4), &dev)?,
+            );
+        }
+        let lora_path = dir.join("z_lora.safetensors");
+        candle_core::safetensors::save(&lt, &lora_path)?;
+
+        let paths = ModelPaths {
+            zimage_turbo: Some(model.clone()),
+            zimage_base: Some(model.clone()),
+            qwen3: Some(enc.clone()),
+            vae: Some(vae_path),
+            ..Default::default()
+        };
+        let perf = PerformanceSettings {
+            flux_quant: FluxQuant::Q8,
+            cache_dir: Some(dir.join("cache")),
+            ..Default::default()
+        };
+        let mut engine = Engine::new(paths, perf)?;
+        let ctl = Control::default();
+
+        let mut run = |kind: ModelKind, loras: Vec<LoraSpec>| -> anyhow::Result<Vec<RgbImage>> {
+            let mut p = GenerationParams::default();
+            p.apply_preset(&kind.default_preset());
+            p.steps = 2;
+            p.width = 256;
+            p.height = 256;
+            p.seed = 3;
+            p.negative_prompt = "blurry".into();
+            let job = Job {
+                prompt: "a red cat".into(),
+                params: p,
+                loras,
+            };
+            let mut images = Vec::new();
+            let mut status = Vec::new();
+            engine.run(&job, &ctl, &mut |e| match e {
+                Event::Image { image, .. } => images.push(image),
+                Event::Status(s) => status.push(s),
+                _ => {}
+            })?;
+            assert!(
+                !status.iter().any(|s| s.starts_with('⚠')),
+                "Warnungen: {status:?}"
+            );
+            Ok(images)
+        };
+
+        let turbo = run(ModelKind::ZImageTurbo, Vec::new())?;
+        assert_eq!(turbo.len(), 1);
+        assert_eq!(turbo[0].dimensions(), (256, 256));
+        // Quantisiert im Cache, zweiter Lauf lädt von dort und liefert dasselbe Bild.
+        let again = run(ModelKind::ZImageTurbo, Vec::new())?;
+        assert_eq!(turbo[0], again[0]);
+        // Base: echte CFG mit Negativ-Prompt, dazu eine Laufzeit-LoRA.
+        let lora = LoraSpec {
+            name: "z_lora".into(),
+            path: lora_path,
+            unet_weight: 1.0,
+            te_weight: 0.0,
+        };
+        let base = run(ModelKind::ZImageBase, vec![lora])?;
+        assert_eq!(base.len(), 1);
+        assert_ne!(base[0], turbo[0]);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

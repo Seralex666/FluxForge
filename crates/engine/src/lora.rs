@@ -121,6 +121,8 @@ pub struct KeyMapper {
     model_keys: HashSet<String>,
     kohya: HashMap<String, String>,
     diffusers: HashMap<String, Target>,
+    /// kohya-Namen der diffusers-Schlüssel (z. B. `lora_unet_layers_0_attention_to_q`).
+    kohya_diffusers: HashMap<String, Target>,
 }
 
 impl KeyMapper {
@@ -131,6 +133,32 @@ impl KeyMapper {
             model_keys,
             kohya,
             diffusers: diffusers_flux_map(),
+            kohya_diffusers: HashMap::new(),
+        }
+    }
+
+    /// Z-Image (Comfy-Namen im Modell). LoRAs von ai-toolkit/diffusers nennen q/k/v
+    /// einzeln (`attention.to_q`) – sie landen als Zeilen-Ausschnitt im fusionierten `qkv`.
+    /// `dim`: Breite des Transformers (3840 beim echten Modell), für die q/k/v-Zeilen in `qkv`.
+    pub fn for_zimage(model_keys: impl IntoIterator<Item = String>, dim: usize) -> Self {
+        let model_keys: HashSet<String> = model_keys.into_iter().collect();
+        let prefixes = ["lora_unet_", "lora_transformer_", "lora_diffusion_model_"];
+        let kohya = kohya_map(&model_keys, &prefixes);
+        let diffusers = diffusers_zimage_map(&model_keys, dim);
+        let mut kohya_diffusers = HashMap::new();
+        for (k, t) in &diffusers {
+            if let Some(base) = k.strip_suffix(".weight") {
+                let flat = base.replace('.', "_");
+                for p in prefixes {
+                    kohya_diffusers.insert(format!("{p}{flat}"), t.clone());
+                }
+            }
+        }
+        Self {
+            model_keys,
+            kohya,
+            diffusers,
+            kohya_diffusers,
         }
     }
 
@@ -141,6 +169,7 @@ impl KeyMapper {
             model_keys,
             kohya,
             diffusers: HashMap::new(),
+            kohya_diffusers: HashMap::new(),
         }
     }
 
@@ -153,6 +182,11 @@ impl KeyMapper {
                 k.clone()
             };
             return Some((k, None, false));
+        }
+        if !bias {
+            if let Some(t) = self.kohya_diffusers.get(stem) {
+                return Some(t.clone());
+            }
         }
         let mut s = stem;
         for p in [
@@ -184,6 +218,40 @@ fn kohya_map(model_keys: &HashSet<String>, prefixes: &[&str]) -> HashMap<String,
                 m.insert(format!("{p}{flat}"), k.clone());
             }
         }
+    }
+    m
+}
+
+/// diffusers-Namen von Z-Image → Comfy-Namen (nach ComfyUI `z_image_to_diffusers`).
+fn diffusers_zimage_map(model_keys: &HashSet<String>, dim: usize) -> HashMap<String, Target> {
+    let mut m: HashMap<String, Target> = HashMap::new();
+    // Blöcke aus den Modellschlüsseln ableiten (layers.N, noise_refiner.N, context_refiner.N).
+    let mut blocks: Vec<String> = model_keys
+        .iter()
+        .filter_map(|k| k.strip_suffix(".attention.qkv.weight").map(str::to_string))
+        .collect();
+    blocks.sort();
+    for b in blocks {
+        for (name, off) in [("to_q", 0), ("to_k", dim), ("to_v", 2 * dim)] {
+            m.insert(
+                format!("{b}.attention.{name}.weight"),
+                (format!("{b}.attention.qkv.weight"), Some((off, dim)), false),
+            );
+        }
+        m.insert(
+            format!("{b}.attention.to_out.0.weight"),
+            (format!("{b}.attention.out.weight"), None, false),
+        );
+    }
+    for (a, b) in [
+        ("all_x_embedder.2-1", "x_embedder"),
+        ("all_final_layer.2-1.linear", "final_layer.linear"),
+        (
+            "all_final_layer.2-1.adaLN_modulation.1",
+            "final_layer.adaLN_modulation.1",
+        ),
+    ] {
+        m.insert(format!("{a}.weight"), (format!("{b}.weight"), None, false));
     }
     m
 }
@@ -545,6 +613,52 @@ mod tests {
             v.push(format!("single_blocks.{i}.linear1.weight"));
         }
         v
+    }
+
+    #[test]
+    fn resolves_zimage_formats() {
+        let keys: Vec<String> = [
+            "layers.0.attention.qkv.weight",
+            "layers.0.attention.out.weight",
+            "layers.0.feed_forward.w1.weight",
+            "noise_refiner.1.attention.qkv.weight",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let m = KeyMapper::for_zimage(keys, 3840);
+        let qkv = |off| {
+            Some((
+                "layers.0.attention.qkv.weight".to_string(),
+                Some((off, 3840)),
+                false,
+            ))
+        };
+        assert_eq!(
+            m.resolve("diffusion_model.layers.0.attention.to_k", false),
+            qkv(3840)
+        );
+        assert_eq!(
+            m.resolve("transformer.layers.0.attention.to_v", false),
+            qkv(7680)
+        );
+        assert_eq!(
+            m.resolve("lora_unet_layers_0_attention_to_q", false),
+            qkv(0)
+        );
+        assert_eq!(
+            m.resolve("diffusion_model.layers.0.attention.to_out.0", false),
+            Some(("layers.0.attention.out.weight".into(), None, false))
+        );
+        assert_eq!(
+            m.resolve("lora_unet_layers_0_feed_forward_w1", false),
+            Some(("layers.0.feed_forward.w1.weight".into(), None, false))
+        );
+        assert_eq!(
+            m.resolve("diffusion_model.noise_refiner.1.attention.to_q", false)
+                .map(|t| t.0),
+            Some("noise_refiner.1.attention.qkv.weight".into())
+        );
     }
 
     #[test]

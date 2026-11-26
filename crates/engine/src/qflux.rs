@@ -27,9 +27,9 @@ use std::sync::Arc;
 /// im Arbeitsspeicher; ausgelagerte Linear-Gewichte werden pro Aufruf hochkopiert.
 #[derive(Clone)]
 pub struct Weights {
-    data: Arc<HashMap<String, Arc<QTensor>>>,
-    path: Vec<String>,
-    device: Device,
+    pub(crate) data: Arc<HashMap<String, Arc<QTensor>>>,
+    pub(crate) path: Vec<String>,
+    pub(crate) device: Device,
 }
 
 type VarBuilder = Weights;
@@ -52,6 +52,27 @@ impl Weights {
             data.insert(
                 name.clone(),
                 Arc::new(content.tensor(&mut file, name, dev)?),
+            );
+        }
+        Ok(Self {
+            data: Arc::new(data),
+            path: Vec::new(),
+            device: device.clone(),
+        })
+    }
+
+    /// Aus unquantisierten Tensoren (Tests, kleine Modelle): jeder Tensor als F32-QTensor.
+    pub fn from_tensors(ts: HashMap<String, Tensor>, device: &Device) -> Result<Self> {
+        let mut data = HashMap::with_capacity(ts.len());
+        for (n, t) in ts {
+            let t = t.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+            data.insert(
+                n,
+                Arc::new(QTensor::quantize_onto(
+                    &t,
+                    candle_core::quantized::GgmlDType::F32,
+                    device,
+                )?),
             );
         }
         Ok(Self {
@@ -126,7 +147,8 @@ pub fn copy_qtensor(q: &QTensor, dev: &Device) -> Result<QTensor> {
 fn offload_key(name: &str) -> Option<(u8, std::cmp::Reverse<usize>, String)> {
     let mut it = name.split('.');
     let group = match it.next()? {
-        "single_blocks" => 0,
+        // FLUX: Single-Blöcke; Z-Image: Hauptschichten (die Refiner bleiben auf der GPU)
+        "single_blocks" | "layers" => 0,
         "double_blocks" => 1,
         _ => return None,
     };
@@ -237,14 +259,14 @@ const ROW_BLOCK: usize = 1024;
 /// rechnet in der Eingabe-dtype und teilt sehr große Produkte in Zeilenblöcke.
 /// Das Gewicht darf im Arbeitsspeicher liegen (wird dann pro Aufruf hochkopiert).
 #[derive(Debug, Clone)]
-struct Linear {
+pub(crate) struct Linear {
     /// GGUF-Name ohne `.weight`, z. B. `single_blocks.3.linear1`
-    name: String,
+    pub(crate) name: String,
     weight: QMatMul,
     bias: Option<Tensor>,
-    in_dim: usize,
-    out_dim: usize,
-    lora: Option<LoraAdapter>,
+    pub(crate) in_dim: usize,
+    pub(crate) out_dim: usize,
+    pub(crate) lora: Option<LoraAdapter>,
 }
 
 impl Module for Linear {
@@ -308,7 +330,7 @@ impl Linear {
         }
     }
 
-    fn qtensor(&self) -> Option<&Arc<QTensor>> {
+    pub(crate) fn qtensor(&self) -> Option<&Arc<QTensor>> {
         match &self.weight {
             QMatMul::QTensor(q) => Some(q),
             _ => None,
@@ -316,17 +338,17 @@ impl Linear {
     }
 
     /// Größe des (quantisierten) Gewichts in Bytes; 0 bei unquantisierten Matrizen.
-    fn weight_bytes(&self) -> usize {
+    pub(crate) fn weight_bytes(&self) -> usize {
         self.qtensor()
             .map(|q| q.storage_size_in_bytes())
             .unwrap_or(0)
     }
 
-    fn on_cpu(&self) -> bool {
+    pub(crate) fn on_cpu(&self) -> bool {
         self.qtensor().map(|q| q.device().is_cpu()).unwrap_or(false)
     }
 
-    fn move_to(&mut self, dev: &Device) -> Result<()> {
+    pub(crate) fn move_to(&mut self, dev: &Device) -> Result<()> {
         if let Some(q) = self.qtensor() {
             if !q.device().same_device(dev) {
                 self.weight = QMatMul::QTensor(Arc::new(copy_qtensor(q, dev)?));
@@ -336,7 +358,7 @@ impl Linear {
     }
 }
 
-fn linear_b(
+pub(crate) fn linear_b(
     in_dim: usize,
     out_dim: usize,
     bias: bool,
@@ -430,9 +452,9 @@ pub fn attention_3d(
 }
 
 /// RoPE-Tabellen (f32, je (B, Token, Kopfdim/2)) für den fusionierten Kernel `rope_i`.
-struct Rope {
-    cos: Tensor,
-    sin: Tensor,
+pub(crate) struct Rope {
+    pub(crate) cos: Tensor,
+    pub(crate) sin: Tensor,
 }
 
 impl Rope {
@@ -457,7 +479,7 @@ impl Rope {
     }
 }
 
-fn attention(q: &Tensor, k: &Tensor, v: &Tensor, pe: &Rope) -> Result<Tensor> {
+pub(crate) fn attention(q: &Tensor, k: &Tensor, v: &Tensor, pe: &Rope) -> Result<Tensor> {
     let dev = q.device();
     let out_dt = q.dtype();
     let att_dt = if dev.is_cuda() && out_dt != DType::F32 {
@@ -478,7 +500,7 @@ fn attention(q: &Tensor, k: &Tensor, v: &Tensor, pe: &Rope) -> Result<Tensor> {
     x.transpose(1, 2)?.flatten_from(2)
 }
 
-fn timestep_embedding(t: &Tensor, dim: usize, dtype: DType) -> Result<Tensor> {
+pub(crate) fn timestep_embedding(t: &Tensor, dim: usize, dtype: DType) -> Result<Tensor> {
     const TIME_FACTOR: f64 = 1000.;
     const MAX_PERIOD: f64 = 10000.;
     if dim % 2 == 1 {

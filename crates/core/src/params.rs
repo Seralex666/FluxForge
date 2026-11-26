@@ -103,6 +103,92 @@ impl SchedulerKind {
     }
 }
 
+/// Welches Bildmodell rechnet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ModelKind {
+    /// FLUX.1-dev (Black Forest Labs), T5-XXL + CLIP-L, Distilled CFG.
+    #[default]
+    Flux1Dev,
+    /// Z-Image Turbo (Tongyi-MAI): destilliert, 8 Schritte, ohne CFG.
+    ZImageTurbo,
+    /// Z-Image (Basis): 28–50 Schritte mit echter CFG und Negativ-Prompt.
+    ZImageBase,
+}
+
+impl ModelKind {
+    pub const ALL: [ModelKind; 3] = [Self::Flux1Dev, Self::ZImageTurbo, Self::ZImageBase];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flux1Dev => "FLUX.1-dev",
+            Self::ZImageTurbo => "Z-Image Turbo",
+            Self::ZImageBase => "Z-Image Base",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|k| k.label().eq_ignore_ascii_case(s.trim()))
+    }
+
+    pub fn is_zimage(self) -> bool {
+        matches!(self, Self::ZImageTurbo | Self::ZImageBase)
+    }
+
+    /// Hat das Modell eine eingebaute („destillierte“) Guidance (nur FLUX.1-dev)?
+    pub fn has_distilled_cfg(self) -> bool {
+        self == Self::Flux1Dev
+    }
+
+    /// Empfohlene Sampling-Werte (FLUX: Forge-Preset; Z-Image: Modellkarte/diffusers,
+    /// Shift 3 wie im Scheduler der Referenz).
+    pub fn default_preset(self) -> SamplingPreset {
+        let d = GenerationParams::default();
+        let base = SamplingPreset {
+            model: self,
+            steps: d.steps,
+            sampler: d.sampler,
+            scheduler: d.scheduler,
+            distilled_cfg_scale: d.distilled_cfg_scale,
+            cfg_scale: d.cfg_scale,
+            cfg_end: d.cfg_end,
+            shift: d.shift,
+            eta: d.eta,
+        };
+        match self {
+            Self::Flux1Dev => base,
+            Self::ZImageTurbo => SamplingPreset {
+                steps: 8,
+                shift: ShiftMode::Manual(3.0),
+                ..base
+            },
+            // diffusers guidance_scale 4 (pos + 4·(pos − neg)) = CFG 5 in der üblichen Form.
+            Self::ZImageBase => SamplingPreset {
+                steps: 30,
+                cfg_scale: 5.0,
+                shift: ShiftMode::Manual(3.0),
+                ..base
+            },
+        }
+    }
+}
+
+/// Sampling-Einstellungen, die je Modell gemerkt werden (Prompt, Größe, Seed und Batch
+/// bleiben beim Modellwechsel erhalten).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SamplingPreset {
+    pub model: ModelKind,
+    pub steps: u32,
+    pub sampler: SamplerKind,
+    pub scheduler: SchedulerKind,
+    pub distilled_cfg_scale: f32,
+    pub cfg_scale: f32,
+    pub cfg_end: f32,
+    pub shift: ShiftMode,
+    pub eta: f32,
+}
+
 /// Wie der Zeitschritt-Shift (μ) bestimmt wird.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub enum ShiftMode {
@@ -121,6 +207,8 @@ pub enum ShiftMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GenerationParams {
+    /// Bildmodell.
+    pub model: ModelKind,
     /// Prompt. LoRA-Tags `<lora:name:gewicht>` werden herausgefiltert.
     pub prompt: String,
     /// Negativer Prompt – wirkt NUR wenn `cfg_scale > 1` (siehe unten).
@@ -158,6 +246,7 @@ pub struct GenerationParams {
 impl Default for GenerationParams {
     fn default() -> Self {
         Self {
+            model: ModelKind::Flux1Dev,
             prompt: String::new(),
             negative_prompt: String::new(),
             // Forge flux_t2i_width/height
@@ -256,6 +345,34 @@ impl GenerationParams {
 
     pub fn total_images(&self) -> u32 {
         self.batch_count * self.batch_size
+    }
+
+    /// Die je Modell gemerkten Sampling-Werte dieses Auftrags.
+    pub fn preset(&self) -> SamplingPreset {
+        SamplingPreset {
+            model: self.model,
+            steps: self.steps,
+            sampler: self.sampler,
+            scheduler: self.scheduler,
+            distilled_cfg_scale: self.distilled_cfg_scale,
+            cfg_scale: self.cfg_scale,
+            cfg_end: self.cfg_end,
+            shift: self.shift,
+            eta: self.eta,
+        }
+    }
+
+    /// Modell und Sampling-Werte übernehmen (Prompt, Größe, Seed, Batch bleiben).
+    pub fn apply_preset(&mut self, s: &SamplingPreset) {
+        self.model = s.model;
+        self.steps = s.steps;
+        self.sampler = s.sampler;
+        self.scheduler = s.scheduler;
+        self.distilled_cfg_scale = s.distilled_cfg_scale;
+        self.cfg_scale = s.cfg_scale;
+        self.cfg_end = s.cfg_end;
+        self.shift = s.shift;
+        self.eta = s.eta;
     }
 }
 

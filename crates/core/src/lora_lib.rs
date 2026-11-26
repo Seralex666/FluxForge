@@ -84,9 +84,67 @@ pub struct TrainInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LoraFamily {
     Flux,
+    ZImage,
     Other,
     #[default]
     Unknown,
+}
+
+impl LoraFamily {
+    pub fn label(self) -> &'static str {
+        match self {
+            LoraFamily::Flux => "FLUX",
+            LoraFamily::ZImage => "Z-Image",
+            LoraFamily::Other => "anderes Modell (SD/SDXL/…)",
+            LoraFamily::Unknown => "unbekannt",
+        }
+    }
+
+    /// Passt die LoRA zum gewählten Modell? Unbekanntes wird nicht ausgegraut.
+    pub fn fits(self, m: crate::params::ModelKind) -> bool {
+        match self {
+            LoraFamily::Flux => !m.is_zimage(),
+            LoraFamily::ZImage => m.is_zimage(),
+            LoraFamily::Other => false,
+            LoraFamily::Unknown => true,
+        }
+    }
+}
+
+/// Familie anhand der Tensornamen (FLUX: double/single blocks; Z-Image: layers mit
+/// attention/feed_forward bzw. die Refiner-Blöcke).
+pub fn detect_family<'a>(names: impl IntoIterator<Item = &'a str>) -> LoraFamily {
+    const FLUX: [&str; 4] = [
+        "double_blocks",
+        "single_blocks",
+        "transformer_blocks",
+        "single_transformer_blocks",
+    ];
+    const ZIMAGE: [&str; 9] = [
+        "noise_refiner",
+        "context_refiner",
+        "attention.to_q",
+        "attention_to_q",
+        "attention.qkv",
+        "attention_qkv",
+        "feed_forward.w",
+        "feed_forward_w",
+        "adaLN_modulation",
+    ];
+    let mut any = false;
+    let mut zimage = false;
+    for k in names {
+        any = true;
+        if FLUX.iter().any(|m| k.contains(m)) {
+            return LoraFamily::Flux;
+        }
+        zimage |= k.contains("layers") && ZIMAGE.iter().any(|m| k.contains(m));
+    }
+    match (any, zimage) {
+        (_, true) => LoraFamily::ZImage,
+        (true, false) => LoraFamily::Other,
+        (false, _) => LoraFamily::Unknown,
+    }
 }
 
 impl LoraEntry {
@@ -212,22 +270,7 @@ fn train_info(header: &serde_json::Map<String, serde_json::Value>) -> TrainInfo 
             .map(|s| s.to_string())
     };
     let tensor_names: Vec<&String> = header.keys().filter(|k| *k != "__metadata__").collect();
-    let flux_markers = [
-        "double_blocks",
-        "single_blocks",
-        "transformer_blocks",
-        "single_transformer_blocks",
-    ];
-    let detected = if tensor_names
-        .iter()
-        .any(|k| flux_markers.iter().any(|m| k.contains(m)))
-    {
-        LoraFamily::Flux
-    } else if tensor_names.is_empty() {
-        LoraFamily::Unknown
-    } else {
-        LoraFamily::Other
-    };
+    let detected = detect_family(tensor_names.iter().map(|k| k.as_str()));
 
     let mut top_tags = Vec::new();
     if let Some(freq) =
@@ -346,5 +389,33 @@ mod tests {
         assert!(e.preview.as_ref().unwrap().ends_with("neon.preview.png"));
         assert_eq!(addnet_hash(&e.path).unwrap().len(), 64);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_families() {
+        use crate::params::ModelKind;
+        let f = |k: &[&str]| detect_family(k.iter().copied());
+        assert_eq!(
+            f(&["lora_unet_double_blocks_0_img_attn_qkv.lora_down.weight"]),
+            LoraFamily::Flux
+        );
+        assert_eq!(
+            f(&["diffusion_model.layers.0.attention.to_q.lora_A.weight"]),
+            LoraFamily::ZImage
+        );
+        assert_eq!(
+            f(&["lora_unet_layers_12_feed_forward_w1.lora_down.weight"]),
+            LoraFamily::ZImage
+        );
+        assert_eq!(
+            f(&["lora_te_text_model_encoder_layers_0_self_attn_q_proj.lora_down.weight"]),
+            LoraFamily::Other
+        );
+        assert_eq!(f(&[]), LoraFamily::Unknown);
+        assert!(LoraFamily::ZImage.fits(ModelKind::ZImageBase));
+        assert!(!LoraFamily::ZImage.fits(ModelKind::Flux1Dev));
+        assert!(LoraFamily::Flux.fits(ModelKind::Flux1Dev));
+        assert!(!LoraFamily::Flux.fits(ModelKind::ZImageTurbo));
+        assert!(LoraFamily::Unknown.fits(ModelKind::ZImageTurbo));
     }
 }

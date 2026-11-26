@@ -11,7 +11,7 @@
 //! Steps: 20, Sampler: Euler, Schedule type: Simple, CFG scale: 1, Distilled CFG Scale: 3.5, Seed: 1, Size: 896x1152, ...
 //! ```
 
-use crate::params::{GenerationParams, SamplerKind, SchedulerKind, ShiftMode};
+use crate::params::{GenerationParams, ModelKind, SamplerKind, SchedulerKind, ShiftMode};
 use crate::prompt::trim_float;
 
 #[derive(Debug, Clone, Default)]
@@ -36,6 +36,9 @@ pub fn create(p: &GenerationParams, seed: u64, extra: &ExtraInfo) -> String {
         ("Seed".into(), seed.to_string()),
         ("Size".into(), format!("{}x{}", p.width, p.height)),
     ];
+    if !p.model.has_distilled_cfg() {
+        fields.retain(|(k, _)| k != "Distilled CFG Scale");
+    }
     if p.uses_true_cfg() && p.cfg_end < 1.0 {
         // Eigenes Feld (Forge kennt es nicht und ignoriert es beim Einlesen).
         fields.insert(4, ("CFG end".into(), trim_float(p.cfg_end)));
@@ -45,6 +48,10 @@ pub fn create(p: &GenerationParams, seed: u64, extra: &ExtraInfo) -> String {
     }
     if let Some(m) = &extra.model_name {
         fields.push(("Model".into(), m.clone()));
+    }
+    if p.model != ModelKind::Flux1Dev {
+        // Eigenes Feld: welches Modell (FLUX fehlt es, wie bei Forge).
+        fields.push(("Architecture".into(), p.model.label().into()));
     }
     match p.shift {
         ShiftMode::ForgeFixed => {}
@@ -125,7 +132,18 @@ pub fn parse(text: &str, base: &GenerationParams) -> GenerationParams {
     p.negative_prompt = neg.join("\n").trim().to_string();
 
     if let Some(line) = param_line {
-        for (k, v) in split_fields(line) {
+        let fields = split_fields(line);
+        // Anderes Modell (ohne Feld „Architecture“: FLUX wie bei Forge) → dessen
+        // Standardwerte als Grundlage, z. B. Shift.
+        let arch = fields
+            .iter()
+            .find(|(k, _)| k == "Architecture")
+            .and_then(|(_, v)| ModelKind::from_label(v))
+            .unwrap_or(ModelKind::Flux1Dev);
+        if arch != p.model {
+            p.apply_preset(&arch.default_preset());
+        }
+        for (k, v) in fields {
             match k.as_str() {
                 "Steps" => p.steps = v.parse().unwrap_or(p.steps),
                 "Sampler" => p.sampler = SamplerKind::from_label(&v).unwrap_or(p.sampler),
@@ -259,6 +277,27 @@ mod tests {
         assert!(t.contains("CFG scale: 2, CFG end: 0.4"), "{t}");
         let q = parse(&t, &GenerationParams::default());
         assert_eq!((q.cfg_scale, q.cfg_end), (2.0, 0.4));
+    }
+
+    #[test]
+    fn zimage_roundtrip_and_switch_back_to_flux() {
+        let mut p = GenerationParams::default();
+        p.apply_preset(&ModelKind::ZImageTurbo.default_preset());
+        p.prompt = "a cat".into();
+        let t = create(&p, 7, &ExtraInfo::default());
+        assert!(t.contains("Architecture: Z-Image Turbo"), "{t}");
+        assert!(!t.contains("Distilled"), "{t}");
+        let q = parse(&t, &GenerationParams::default());
+        assert_eq!(q.model, ModelKind::ZImageTurbo);
+        assert_eq!(q.steps, 8);
+        assert_eq!(q.shift, ShiftMode::Manual(3.0));
+        // Forge-/FLUX-Infotext auf Z-Image-Einstellungen → zurück auf FLUX-Werte.
+        let f = parse(
+            "x\nSteps: 20, Sampler: Euler, CFG scale: 1, Seed: 1, Size: 64x64",
+            &q,
+        );
+        assert_eq!(f.model, ModelKind::Flux1Dev);
+        assert_eq!(f.shift, ShiftMode::ForgeFixed);
     }
 
     #[test]

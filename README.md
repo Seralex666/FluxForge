@@ -15,6 +15,9 @@ aber konzentriert auf das Wesentliche: eine EXE, kein Python, kein Browser.
 * Pfade aus einer bestehenden Forge-Installation mit einem Klick übernehmen
 * **Bild → Prompt**: Qwen3-VL beschreibt ein Bild als FLUX-Prompt (ausführlich,
   kurz, Schlagworte oder eigene Anweisung) – nativ, ohne Zusatzprogramm
+* **Z-Image Turbo und Base** (Tongyi-MAI) als zweites Modell: oben in der
+  Leiste umschalten; Sampling-Werte merkt sich FluxForge je Modell, LoRAs des
+  jeweils anderen Modells werden ausgegraut
 
 Dokumentation:
 
@@ -29,7 +32,14 @@ Dokumentation:
 | FLUX.1-dev | `flux1-dev.safetensors` (23 GB) oder `flux1-dev-Q8_0.gguf` (12,7 GB) | fp8-safetensors werden beim Laden zu bf16 |
 | T5-XXL | `t5xxl_fp16.safetensors` oder `t5xxl_fp8_e4m3fn.safetensors` | |
 | CLIP-L | `clip_l.safetensors` | |
-| VAE | `ae.safetensors` | |
+| VAE | `ae.safetensors` | auch für Z-Image |
+| Z-Image Turbo | `z_image_turbo_bf16.safetensors` (12,3 GB, ComfyUI) oder GGUF | optional; wird einmalig quantisiert (Cache) |
+| Z-Image Base | `z_image_bf16.safetensors` (12,3 GB, ComfyUI) oder GGUF | optional |
+| Qwen3-4B | `qwen_3_4b.safetensors` (8 GB, ComfyUI) oder diffusers-Ordner `text_encoder` | Text-Encoder für Z-Image |
+
+Der Qwen3-Tokenizer (`tokenizer.json`) wird neben dem Text-Encoder, im
+diffusers-Ordner `tokenizer` oder im Bild-zu-Text-Modell (Qwen3-VL, gleicher
+Wortschatz) gesucht; sonst in den Einstellungen eintragen.
 
 In den Einstellungen „Forge-Ordner“ auf z. B. `D:\_AI\Forge WebUI` setzen und
 „Pfade übernehmen“ klicken – FluxForge sucht die Dateien in `models/`.

@@ -539,3 +539,70 @@ fn sampling_greedy_and_topk() {
 fn clean_strips_prefix_and_quotes() {
     assert_eq!(clean("  \"Prompt: a cat\n on  a mat\" "), "a cat on a mat");
 }
+
+/// Text-Encoder für Z-Image: verborgener Zustand nach den ersten Schichten (ohne Cache,
+/// Präfix `model.`) gegen candles Qwen3 mit entsprechend weniger Schichten (+ Schluss-Norm).
+#[test]
+fn encoder_hidden_matches_candle_qwen3() {
+    use candle_transformers::models::qwen3 as q3;
+    let all = tiny_weights(3);
+    // Plain-Qwen3-Namen: model.language_model.* → model.*
+    let w: HashMap<String, Tensor> = all
+        .into_iter()
+        .filter_map(|(k, v)| {
+            k.strip_prefix("model.language_model.")
+                .map(|r| (format!("model.{r}"), v))
+        })
+        .collect();
+    let tc = model::TextConfig {
+        hidden_size: 32,
+        intermediate_size: 48,
+        num_hidden_layers: 3,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 16,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10000.0,
+        vocab_size: 64,
+        tie_word_embeddings: true,
+        rope_scaling: None,
+    };
+    let opts = LoadOpts {
+        dtype: DType::F32,
+        quant: None,
+    };
+    let dev = Device::Cpu;
+    let mut enc =
+        model::Text::load_encoder(&w, &tc, "model.", 2, opts).unwrap_or_else(|e| panic!("{e:#}"));
+    enc.norms_to(&dev).unwrap_or_else(|e| panic!("{e:#}"));
+    let ids = [1u32, 5, 9, 3, 7, 2, 11];
+    let x = enc.embed(&ids, &dev).unwrap_or_else(|e| panic!("{e}"));
+    let h = enc.hidden(x).unwrap_or_else(|e| panic!("{e:#}"));
+    let norm = candle_nn::RmsNorm::new(w["model.norm.weight"].clone(), 1e-6);
+    let got = candle_core::Module::forward(&norm, &h).unwrap_or_else(|e| panic!("{e}"));
+
+    let cfg = q3::Config {
+        vocab_size: 64,
+        hidden_size: 32,
+        intermediate_size: 48,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        head_dim: 16,
+        attention_bias: false,
+        num_key_value_heads: 2,
+        max_position_embeddings: 128,
+        sliding_window: None,
+        max_window_layers: 2,
+        tie_word_embeddings: true,
+        rope_theta: 10000.0,
+        rms_norm_eps: 1e-6,
+        use_sliding_window: false,
+        hidden_act: candle_nn::Activation::Silu,
+    };
+    let vb = candle_nn::VarBuilder::from_tensors(w, DType::F32, &dev);
+    let mut cm = q3::Model::new(&cfg, vb).unwrap_or_else(|e| panic!("{e}"));
+    let input = Tensor::new(&[ids], &dev).unwrap_or_else(|e| panic!("{e}"));
+    let want = cm.forward(&input, 0).unwrap_or_else(|e| panic!("{e}"));
+    let d = max_diff(&got, &want);
+    assert!(d < 1e-4, "Abweichung {d}");
+}

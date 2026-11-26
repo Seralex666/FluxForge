@@ -136,3 +136,28 @@ pub const CAPTION_TAB: &str =
     "Ein Bild mit Qwen3-VL beschreiben lassen und als Prompt übernehmen.\n\
 Du kannst ein Bild auch direkt auf diesen Tab ziehen.";
 pub const LORA_THUMB: &str = "Größe der Vorschaubilder im LoRA-Raster (wird gespeichert).";
+
+pub const MODEL: &str = "Bildmodell wählen.\n\
+FLUX.1-dev: T5 + CLIP, Distilled CFG, ~20–30 Schritte.\n\
+Z-Image Turbo: sehr schnell, 8 Schritte ohne CFG, gut bei Fotos und Text im Bild.\n\
+Z-Image Base: das unbeschleunigte Grundmodell, 28–50 Schritte mit echter CFG und\n\
+Negativ-Prompt; vielseitiger und besser für LoRAs, aber deutlich langsamer.\n\
+Sampling-Werte (Schritte, CFG, Shift …) merkt sich FluxForge je Modell.\n\
+LoRAs passen nur zum eigenen Modell; fremde werden ausgegraut.";
+
+pub const CFG_ZIMAGE_TURBO: &str =
+    "Z-Image Turbo ist auf CFG 1 destilliert (kein zweiter Durchlauf).\n\
+Höhere Werte machen das Bild meist schlechter und kosten doppelt Zeit.";
+
+pub const CFG_ZIMAGE_BASE: &str = "Echte CFG mit Negativ-Prompt – bei Z-Image Base nötig.\n\
+Empfohlen 4–6 (5 hier entspricht „guidance 4“ im diffusers-Beispiel).\n\
+Jeder Schritt rechnet doppelt; „CFG bis“ spart Zeit am Ende.";
+
+pub const ZIMAGE_PATHS: &str = "Z-Image (Tongyi-MAI) als ComfyUI-Einzeldatei, z. B.\n\
+z_image_turbo_bf16.safetensors bzw. z_image_bf16.safetensors (oder GGUF).\n\
+Wird beim ersten Start einmalig quantisiert und im Cache gespeichert (wie FLUX).\n\
+Text-Encoder: qwen_3_4b.safetensors (ComfyUI) oder der diffusers-Ordner text_encoder.";
+
+pub const QWEN3_TOKENIZER: &str =
+    "Tokenizer leer lassen: FluxForge sucht tokenizer.json neben dem Text-Encoder, \
+im diffusers-Ordner „tokenizer“ und im Bild-zu-Text-Modell (Qwen3-VL hat denselben Wortschatz).";

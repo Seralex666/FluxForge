@@ -9,7 +9,9 @@ use fluxforge_core::config::{
     AppConfig, FluxQuant, ImageFormat, LoraPreviewMode, PreviewMethod, SideTab, WeightDtype,
 };
 use fluxforge_core::lora_lib::{self, LoraEntry};
-use fluxforge_core::params::{limits, GenerationParams, SamplerKind, SchedulerKind, ShiftMode};
+use fluxforge_core::params::{
+    limits, GenerationParams, ModelKind, SamplerKind, SchedulerKind, ShiftMode,
+};
 use fluxforge_core::{aspect, filename, imageio, infotext, prompt, schedule};
 use fluxforge_engine::{text::TextEncoders, Event, Job, LoraSpec};
 use image::RgbImage;
@@ -102,7 +104,9 @@ impl App {
             cc.egui_ctx.clone(),
         );
         let loras = lora_lib::scan(&cfg.models.lora_dirs);
-        let first_start = cfg.models.flux.is_none();
+        let first_start = ModelKind::ALL
+            .iter()
+            .all(|&k| cfg.models.transformer(k).is_none());
         Self {
             worker,
             device: "startet…".into(),
@@ -148,6 +152,21 @@ impl App {
         self.error = None;
         let p = self.cfg.last_params.sanitized();
         self.cfg.last_params = p.clone();
+        let m = &self.cfg.models;
+        let missing = if m.transformer(p.model).is_none() {
+            Some(p.model.label())
+        } else if p.model.is_zimage() && m.qwen3.is_none() {
+            Some("Qwen3-4B (Text-Encoder für Z-Image)")
+        } else {
+            None
+        };
+        if let Some(what) = missing {
+            self.error = Some(format!(
+                "Kein Pfad für {what} – bitte unter Einstellungen → Modelle eintragen."
+            ));
+            self.show_settings = true;
+            return;
+        }
         let parsed = prompt::parse(&p.prompt);
         let mut specs = Vec::new();
         let mut extra = infotext::ExtraInfo::default();
@@ -183,7 +202,7 @@ impl App {
         let model_name = self
             .cfg
             .models
-            .flux
+            .transformer(p.model)
             .as_ref()
             .and_then(|f| f.file_stem())
             .map(|s| s.to_string_lossy().to_string())
@@ -369,7 +388,7 @@ impl App {
             match imageio::read_png_infotext(&p) {
                 Ok(Some(t)) => {
                     let parsed = infotext::parse(&t, &self.cfg.last_params);
-                    self.cfg.last_params = parsed.sanitized();
+                    self.cfg.adopt_params(parsed.sanitized());
                     self.log
                         .push(format!("Parameter aus {} übernommen", p.display()));
                 }
@@ -652,7 +671,32 @@ impl App {
     fn ui_top(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("FluxForge").size(17.0).strong());
-            ui.label(RichText::new("FLUX.1-dev").weak());
+            let cur = self.cfg.last_params.model;
+            let mut pick = cur;
+            egui::ComboBox::from_id_salt("model")
+                .selected_text(RichText::new(cur.label()).strong())
+                .show_ui(ui, |ui| {
+                    for k in ModelKind::ALL {
+                        let has = self.cfg.models.transformer(k).is_some();
+                        let text = if has {
+                            RichText::new(k.label())
+                        } else {
+                            RichText::new(format!("{} (kein Pfad)", k.label())).weak()
+                        };
+                        ui.selectable_value(&mut pick, k, text);
+                    }
+                })
+                .response
+                .on_hover_text(help::MODEL);
+            if pick != cur {
+                self.cfg.switch_model(pick);
+                if self.cfg.models.transformer(pick).is_none() {
+                    self.error = Some(format!(
+                        "Für {} ist noch kein Pfad eingetragen (Einstellungen → Modelle).",
+                        pick.label()
+                    ));
+                }
+            }
             ui.separator();
             ui.label(format!("Gerät: {}", self.device));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -820,7 +864,15 @@ impl App {
                 TextEncoders::count_tokens(&clean),
             );
         }
-        if let Some((t5, clip)) = self.token_cache.1 {
+        if self.cfg.last_params.model.is_zimage() {
+            ui.label(
+                RichText::new(
+                    "Text-Encoder Qwen3-4B · bis 512 Tokens · Deutsch/Englisch/Chinesisch",
+                )
+                .small()
+                .weak(),
+            );
+        } else if let Some((t5, clip)) = self.token_cache.1 {
             let max = self.cfg.last_params.t5_max_tokens;
             let col = if t5 > max {
                 Color32::from_rgb(220, 90, 60)
@@ -920,24 +972,31 @@ impl App {
                     });
                 ui.end_row();
 
-                ui.label("Distilled CFG").on_hover_text(help::DCFG);
-                ui.add(
-                    egui::Slider::new(
-                        &mut p.distilled_cfg_scale,
-                        limits::DCFG_MIN..=limits::DCFG_MAX,
-                    )
-                    .step_by(0.1)
-                    .fixed_decimals(1),
-                );
-                ui.end_row();
+                if p.model.has_distilled_cfg() {
+                    ui.label("Distilled CFG").on_hover_text(help::DCFG);
+                    ui.add(
+                        egui::Slider::new(
+                            &mut p.distilled_cfg_scale,
+                            limits::DCFG_MIN..=limits::DCFG_MAX,
+                        )
+                        .step_by(0.1)
+                        .fixed_decimals(1),
+                    );
+                    ui.end_row();
+                }
 
-                ui.label("CFG Scale").on_hover_text(help::CFG);
+                let cfg_help = match p.model {
+                    ModelKind::Flux1Dev => help::CFG,
+                    ModelKind::ZImageTurbo => help::CFG_ZIMAGE_TURBO,
+                    ModelKind::ZImageBase => help::CFG_ZIMAGE_BASE,
+                };
+                ui.label("CFG Scale").on_hover_text(cfg_help);
                 ui.add(
                     egui::Slider::new(&mut p.cfg_scale, limits::CFG_MIN..=limits::CFG_MAX)
                         .step_by(0.1)
                         .fixed_decimals(1),
                 )
-                .on_hover_text(help::CFG);
+                .on_hover_text(cfg_help);
                 ui.end_row();
 
                 if p.uses_true_cfg() {
@@ -1013,11 +1072,23 @@ impl App {
             egui::Slider::new(&mut p.eta, 0.0..=1.0).text("Eta"),
         )
         .on_hover_text(help::ETA);
-        ui.horizontal(|ui| {
-            ui.label("T5-Tokens").on_hover_text(help::T5_TOKENS);
-            ui.selectable_value(&mut p.t5_max_tokens, 256, "256");
-            ui.selectable_value(&mut p.t5_max_tokens, 512, "512");
-        });
+        if !p.model.is_zimage() {
+            ui.horizontal(|ui| {
+                ui.label("T5-Tokens").on_hover_text(help::T5_TOKENS);
+                ui.selectable_value(&mut p.t5_max_tokens, 256, "256");
+                ui.selectable_value(&mut p.t5_max_tokens, 512, "512");
+            });
+        }
+        if ui
+            .small_button("Empfohlene Werte")
+            .on_hover_text(format!(
+                "Schritte, Sampler, Scheduler, CFG und Shift auf die Vorgaben für {} setzen",
+                p.model.label()
+            ))
+            .clicked()
+        {
+            p.apply_preset(&p.model.default_preset());
+        }
     }
 
     fn ui_size(&mut self, ui: &mut egui::Ui) {
@@ -1180,7 +1251,7 @@ impl App {
                     }
                 });
                 if let Some(p) = apply {
-                    self.cfg.last_params = p;
+                    self.cfg.adopt_params(p);
                 }
                 if save {
                     self.save_selected();
@@ -1276,15 +1347,21 @@ impl App {
         for l in &parsed.loras {
             ui.horizontal(|ui| {
                 let mut w = l.unet_weight;
-                let found = self
+                let model = self.cfg.last_params.model;
+                let entry = self
                     .loras
                     .iter()
-                    .any(|e| e.name.eq_ignore_ascii_case(&l.name));
-                let name = if found {
-                    RichText::new(&l.name)
-                } else {
-                    RichText::new(format!("{} (fehlt)", l.name))
-                        .color(Color32::from_rgb(220, 90, 60))
+                    .find(|e| e.name.eq_ignore_ascii_case(&l.name));
+                let name = match entry {
+                    None => RichText::new(format!("{} (fehlt)", l.name))
+                        .color(Color32::from_rgb(220, 90, 60)),
+                    Some(e) if !e.train.detected.fits(model) => RichText::new(format!(
+                        "{} (für {}, wird übersprungen)",
+                        l.name,
+                        e.train.detected.label()
+                    ))
+                    .color(ui.visuals().warn_fg_color),
+                    Some(_) => RichText::new(&l.name),
                 };
                 if ui
                     .add(egui::DragValue::new(&mut w).speed(0.01).range(-3.0..=3.0))
@@ -1396,7 +1473,8 @@ impl App {
         }
         let thumb = self.thumb(ui.ctx(), i, budget);
         let e = &self.loras[i];
-        let is_flux = e.train.detected != lora_lib::LoraFamily::Other;
+        let model = self.cfg.last_params.model;
+        let fits = e.train.detected.fits(model);
         let square = egui::Rect::from_min_size(rect.min, Vec2::splat(size));
         let painter = ui.painter_at(rect);
         let visuals = ui.visuals();
@@ -1407,11 +1485,17 @@ impl App {
                 let s = t.size_vec2();
                 let k = (size / s.x).min(size / s.y);
                 let r = egui::Rect::from_center_size(square.center(), s * k);
+                // Passt die LoRA nicht zum gewählten Modell: Bild abdunkeln.
+                let tint = if fits {
+                    Color32::WHITE
+                } else {
+                    Color32::from_gray(80)
+                };
                 painter.image(
                     t.id(),
                     r,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
+                    tint,
                 );
             }
             None => {
@@ -1431,7 +1515,7 @@ impl App {
             name.pop();
             name.push('…');
         }
-        let color = if is_flux {
+        let color = if fits {
             visuals.text_color()
         } else {
             visuals.weak_text_color()
@@ -1477,10 +1561,14 @@ impl App {
             } else {
                 format!("\n📁 {}", e.folder)
             },
-            if is_flux {
-                ""
+            if fits {
+                String::new()
             } else {
-                "\nKeine FLUX-LoRA erkannt"
+                format!(
+                    "\nPasst nicht zu {} (erkannt: {})",
+                    model.label(),
+                    e.train.detected.label()
+                )
             }
         );
         let big = thumb.clone();
@@ -1548,6 +1636,17 @@ impl App {
             .small()
             .weak(),
         );
+        let fam = e.train.detected;
+        let fam_text = RichText::new(format!("Typ: {}", fam.label())).small();
+        if fam.fits(self.cfg.last_params.model) {
+            ui.label(fam_text.weak());
+        } else {
+            ui.label(fam_text.color(ui.visuals().warn_fg_color))
+                .on_hover_text(format!(
+                    "Passt nicht zu {} – wird beim Generieren übersprungen",
+                    self.cfg.last_params.model.label()
+                ));
+        }
         if let Some(b) = &e.train.base_model {
             ui.label(RichText::new(format!("Basis: {b}")).small().weak());
         }
@@ -1674,7 +1773,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Forge-Ordner:");
                     ui.text_edit_singleline(&mut self.forge_root);
-                    if ui.button("Pfade übernehmen").on_hover_text("Sucht FLUX, T5, CLIP-L, VAE und LoRA-Ordner in der Forge-Installation").clicked() {
+                    if ui.button("Pfade übernehmen").on_hover_text("Sucht FLUX, T5, CLIP-L, VAE, Z-Image, Qwen3-4B und LoRA-Ordner in der Forge-Installation").clicked() {
                         let report = self.cfg.import_forge(Path::new(&self.forge_root));
                         self.log.extend(report);
                         apply_engine = true;
@@ -1686,6 +1785,13 @@ impl App {
                 apply_engine |= path_row(ui, "T5-XXL", &mut m.t5, &["safetensors"]);
                 apply_engine |= path_row(ui, "CLIP-L", &mut m.clip_l, &["safetensors"]);
                 apply_engine |= path_row(ui, "VAE (ae)", &mut m.vae, &["safetensors", "sft"]);
+                ui.label(RichText::new("Z-Image (nutzt dieselbe VAE wie FLUX)").strong())
+                    .on_hover_text(help::ZIMAGE_PATHS);
+                apply_engine |= path_row(ui, "Turbo", &mut m.zimage_turbo, &["safetensors", "gguf", "sft"]);
+                apply_engine |= path_row(ui, "Base", &mut m.zimage_base, &["safetensors", "gguf", "sft"]);
+                apply_engine |= path_row_or_dir(ui, "Qwen3-4B", &mut m.qwen3, &["safetensors"]);
+                apply_engine |= path_row(ui, "Tokenizer", &mut m.qwen3_tokenizer, &["json"]);
+                ui.label(RichText::new(help::QWEN3_TOKENIZER).small().weak());
                 apply_engine |= path_row(ui, "Bild zu Text", &mut m.caption_model, &[]);
                 ui.label(RichText::new(help::CAPTION_MODEL).small().weak());
 
@@ -1893,6 +1999,26 @@ impl eframe::App for App {
 // ---------------------------------------------------------------------- Hilfen
 
 fn path_row(ui: &mut egui::Ui, label: &str, value: &mut Option<PathBuf>, exts: &[&str]) -> bool {
+    path_row_impl(ui, label, value, exts, false)
+}
+
+/// Wie [`path_row`], nimmt aber auch einen Ordner (z. B. diffusers-Text-Encoder).
+fn path_row_or_dir(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut Option<PathBuf>,
+    exts: &[&str],
+) -> bool {
+    path_row_impl(ui, label, value, exts, true)
+}
+
+fn path_row_impl(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut Option<PathBuf>,
+    exts: &[&str],
+    or_dir: bool,
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.add_sized([90.0, 20.0], egui::Label::new(label));
@@ -1904,7 +2030,13 @@ fn path_row(ui: &mut egui::Ui, label: &str, value: &mut Option<PathBuf>, exts: &
         let folder = exts.is_empty();
         let ok = value
             .as_ref()
-            .map(|p| if folder { p.is_dir() } else { p.is_file() })
+            .map(|p| {
+                if folder {
+                    p.is_dir()
+                } else {
+                    p.is_file() || (or_dir && p.is_dir())
+                }
+            })
             .unwrap_or(false);
         let color = if ok || s.is_empty() {
             ui.visuals().text_color()
@@ -1931,6 +2063,17 @@ fn path_row(ui: &mut egui::Ui, label: &str, value: &mut Option<PathBuf>, exts: &
                 rfd::FileDialog::new().add_filter(label, exts).pick_file()
             };
             if let Some(p) = picked {
+                *value = Some(p);
+                changed = true;
+            }
+        }
+        if or_dir
+            && ui
+                .button("📁")
+                .on_hover_text("Ordner wählen (diffusers-Format)")
+                .clicked()
+        {
+            if let Some(p) = rfd::FileDialog::new().pick_folder() {
                 *value = Some(p);
                 changed = true;
             }

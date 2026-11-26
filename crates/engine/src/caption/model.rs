@@ -180,7 +180,16 @@ impl Lin {
         let mut dims = x.dims().to_vec();
         let k = dims.pop().unwrap_or(1);
         let x2 = x.contiguous()?.reshape((x.elem_count() / k.max(1), k))?;
-        let y = self.w.forward(&x2)?;
+        // Gewicht im Arbeitsspeicher (Text-Encoder von Z-Image): für diesen Aufruf hochkopieren.
+        let staged;
+        let w = match &self.w {
+            QMatMul::QTensor(q) if !q.device().same_device(x.device()) => {
+                staged = QMatMul::from_qtensor(crate::qflux::copy_qtensor(q, x.device())?)?;
+                &staged
+            }
+            w => w,
+        };
+        let y = w.forward(&x2)?;
         dims.push(self.out);
         let y = y.reshape(dims)?;
         Ok(match &self.b {
@@ -611,9 +620,8 @@ struct Layer {
 }
 
 impl Layer {
-    fn load(src: &dyn Source, cfg: &TextConfig, i: usize, o: LoadOpts) -> Result<Self> {
-        let p = "model.language_model";
-        let l = format!("{p}.layers.{i}");
+    fn load(src: &dyn Source, cfg: &TextConfig, p: &str, i: usize, o: LoadOpts) -> Result<Self> {
+        let l = format!("{p}layers.{i}");
         let a = format!("{l}.self_attn");
         let m = format!("{l}.mlp");
         Ok(Layer {
@@ -693,7 +701,8 @@ pub struct Text {
     embed: Tensor,
     layers: Vec<Layer>,
     norm: Norm,
-    lm_head: Lin,
+    /// Fehlt beim reinen Text-Encoder (Z-Image braucht nur verborgene Zustände).
+    lm_head: Option<Lin>,
     cfg: TextConfig,
     /// Inverse Frequenzen (Kopfdim/2) und Achse (0 = T, 1 = H, 2 = W) je Frequenz.
     inv_freq: Vec<(f32, usize)>,
@@ -707,17 +716,49 @@ pub type Pos3 = [u32; 3];
 
 impl Text {
     fn load(src: &dyn Source, cfg: &TextConfig, mrope: &[usize], o: LoadOpts) -> Result<Self> {
-        let p = "model.language_model";
-        let embed = src.tensor(&format!("{p}.embed_tokens.weight"))?;
-        let lm_head = if cfg.tie_word_embeddings {
-            Lin::from_tensor(embed.clone(), None, o)?
-        } else {
-            Lin::load(src, &["lm_head".to_string()], false, o)?
+        Self::load_with(
+            src,
+            cfg,
+            "model.language_model.",
+            cfg.num_hidden_layers,
+            true,
+            mrope,
+            o,
+        )
+    }
+
+    /// Nur die ersten `layers` Schichten ohne Ausgabekopf – als Text-Encoder (Z-Image:
+    /// verborgener Zustand der vorletzten Schicht). `prefix` z. B. `model.` oder leer.
+    pub fn load_encoder(
+        src: &dyn Source,
+        cfg: &TextConfig,
+        prefix: &str,
+        layers: usize,
+        o: LoadOpts,
+    ) -> Result<Self> {
+        Self::load_with(src, cfg, prefix, layers, false, &[], o)
+    }
+
+    fn load_with(
+        src: &dyn Source,
+        cfg: &TextConfig,
+        p: &str,
+        n_layers: usize,
+        head: bool,
+        mrope: &[usize],
+        o: LoadOpts,
+    ) -> Result<Self> {
+        let embed = src.tensor(&format!("{p}embed_tokens.weight"))?;
+        let lm_head = match (head, cfg.tie_word_embeddings) {
+            (false, _) => None,
+            (true, true) => Some(Lin::from_tensor(embed.clone(), None, o)?),
+            (true, false) => Some(Lin::load(src, &["lm_head".to_string()], false, o)?),
         };
         // Lookup-Tabelle in der Rechen-dtype (bf16 bleibt bf16: 0,8 GB RAM).
         let embed = embed.to_dtype(o.dtype)?;
-        let layers = load_parallel(cfg.num_hidden_layers, |i| Layer::load(src, cfg, i, o))?;
-        let norm = Norm::rms(src, &format!("{p}.norm"), cfg.rms_norm_eps, o.dtype)?;
+        let n_layers = n_layers.min(cfg.num_hidden_layers);
+        let layers = load_parallel(n_layers, |i| Layer::load(src, cfg, p, i, o))?;
+        let norm = Norm::rms(src, &format!("{p}norm"), cfg.rms_norm_eps, o.dtype)?;
         Ok(Self {
             embed,
             layers,
@@ -881,13 +922,87 @@ impl Text {
         }
         self.len = total;
         let last = h.narrow(1, t - 1, 1)?.reshape((1, hidden))?;
-        let logits = self.lm_head.forward(&self.norm.forward(&last)?)?;
+        let head = self
+            .lm_head
+            .as_ref()
+            .context("Modell ohne Ausgabekopf geladen")?;
+        let logits = head.forward(&self.norm.forward(&last)?)?;
         Ok(logits.squeeze(0)?.to_dtype(DType::F32)?)
+    }
+
+    /// Verborgener Zustand nach allen geladenen Schichten (ohne Schluss-Norm) für einen
+    /// Text ohne Cache: `x` (1, T, Hidden), Positionen 0…T−1, kausale Maske.
+    /// Die Gewichte dürfen im Arbeitsspeicher liegen (werden je Schicht hochkopiert);
+    /// die Norm-Gewichte müssen auf dem Gerät von `x` liegen ([`Text::norms_to`]).
+    pub fn hidden(&self, x: Tensor) -> Result<Tensor> {
+        let (_, t, _) = x.dims3()?;
+        let dev = x.device().clone();
+        let dt = x.dtype();
+        let heads = self.cfg.num_attention_heads;
+        let kvh = self.cfg.num_key_value_heads;
+        let hd = self.cfg.head_dim;
+        let groups = heads / kvh;
+        let pos: Vec<Pos3> = (0..t as u32).map(|i| [i, i, i]).collect();
+        let (cos, sin) = self.rope(&pos, &dev, dt)?;
+        let scale = 1.0 / (hd as f64).sqrt();
+        let m: Vec<f32> = (0..t)
+            .flat_map(|i| (0..t).map(move |j| if j > i { f32::NEG_INFINITY } else { 0.0 }))
+            .collect();
+        let mask = Tensor::from_vec(m, (t, t), &dev)?.repeat((groups, 1))?;
+        let inter = self.cfg.intermediate_size;
+        let mut h = x;
+        for l in &self.layers {
+            let y = l.in_norm.forward(&h)?;
+            let qkv = l.qkv.forward(&y)?;
+            let q = qkv.narrow(2, 0, heads * hd)?.reshape((1, t, heads, hd))?;
+            let k = qkv
+                .narrow(2, heads * hd, kvh * hd)?
+                .reshape((1, t, kvh, hd))?;
+            let v = qkv
+                .narrow(2, (heads + kvh) * hd, kvh * hd)?
+                .reshape((1, t, kvh, hd))?;
+            let q = l.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
+            let k = l.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
+            let v = v.transpose(1, 2)?.contiguous()?;
+            let q = candle_nn::rotary_emb::rope(&q, &cos, &sin)?;
+            let k = candle_nn::rotary_emb::rope(&k, &cos, &sin)?.squeeze(0)?;
+            let qg = (q * scale)?.reshape((kvh, groups * t, hd))?;
+            let a = attention(&qg, &k, &v.squeeze(0)?, Some(&mask))?
+                .reshape((1, heads, t, hd))?
+                .transpose(1, 2)?
+                .reshape((1, t, heads * hd))?;
+            h = (h + l.o.forward(&a)?)?;
+            let y = l.gate_up.forward(&l.post_norm.forward(&h)?)?;
+            let g = y.narrow(2, 0, inter)?.silu()?;
+            let u = y.narrow(2, inter, inter)?;
+            h = (h + l.down.forward(&(g * u)?)?)?;
+        }
+        Ok(h)
+    }
+
+    /// Nur die (kleinen) Norm-Gewichte auf `dev` legen; die Matrizen bleiben, wo sie sind.
+    pub fn norms_to(&mut self, dev: &Device) -> Result<()> {
+        self.norm.move_to(dev)?;
+        for l in &mut self.layers {
+            l.in_norm.move_to(dev)?;
+            l.post_norm.move_to(dev)?;
+            l.q_norm.move_to(dev)?;
+            l.k_norm.move_to(dev)?;
+        }
+        Ok(())
+    }
+
+    /// Bytes der Matrizen (für die Anzeige des Arbeitsspeichers).
+    pub fn matrix_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| l.qkv.bytes() + l.o.bytes() + l.gate_up.bytes() + l.down.bytes())
+            .sum()
     }
 
     /// Bytes, die auf der GPU liegen (ohne Embedding-Tabelle und Cache).
     fn bytes(&self) -> usize {
-        self.lm_head.bytes()
+        self.lm_head.as_ref().map(Lin::bytes).unwrap_or(0)
             + self.norm.bytes()
             + self
                 .layers
@@ -907,7 +1022,9 @@ impl Text {
 
     fn move_to(&mut self, dev: &Device) -> Result<()> {
         self.drop_cache();
-        self.lm_head.move_to(dev)?;
+        if let Some(h) = &mut self.lm_head {
+            h.move_to(dev)?;
+        }
         self.norm.move_to(dev)?;
         for l in &mut self.layers {
             l.in_norm.move_to(dev)?;

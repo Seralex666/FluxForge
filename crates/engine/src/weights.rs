@@ -65,6 +65,14 @@ impl PatchedSafetensors {
         self.load(name, DType::F32, &Device::Cpu)
     }
 
+    /// Form eines Tensors (ohne Präfix angegeben).
+    pub fn shape_of(&self, name: &str) -> Option<Vec<usize>> {
+        self.st
+            .get(&format!("{}{name}", self.prefix))
+            .ok()
+            .map(|v| v.shape().to_vec())
+    }
+
     /// dtype eines Tensors (zur Anzeige, z. B. „F8E4M3“).
     pub fn dtype_of(&self, name: &str) -> Option<String> {
         self.st
