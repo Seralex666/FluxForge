@@ -142,7 +142,7 @@ impl ModelKind {
     }
 
     /// Empfohlene Sampling-Werte (FLUX: Forge-Preset; Z-Image: Modellkarte/diffusers,
-    /// Shift 3 wie im Scheduler der Referenz).
+    /// Shift wie in `scheduler_config.json`: Turbo 3, Base 6).
     pub fn default_preset(self) -> SamplingPreset {
         let d = GenerationParams::default();
         let base = SamplingPreset {
@@ -167,7 +167,7 @@ impl ModelKind {
             Self::ZImageBase => SamplingPreset {
                 steps: 30,
                 cfg_scale: 5.0,
-                shift: ShiftMode::Manual(3.0),
+                shift: ShiftMode::Manual(6.0),
                 ..base
             },
         }
