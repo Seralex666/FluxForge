@@ -181,10 +181,20 @@ impl Lin {
         let k = dims.pop().unwrap_or(1);
         let x2 = x.contiguous()?.reshape((x.elem_count() / k.max(1), k))?;
         // Gewicht im Arbeitsspeicher (Text-Encoder von Z-Image): für diesen Aufruf hochkopieren.
+        // Auch nicht quantisierte (Eingangsbreite nicht durch die Blockgröße teilbar).
+        let dev = x.device();
         let staged;
         let w = match &self.w {
-            QMatMul::QTensor(q) if !q.device().same_device(x.device()) => {
-                staged = QMatMul::from_qtensor(crate::qflux::copy_qtensor(q, x.device())?)?;
+            QMatMul::QTensor(q) if !q.device().same_device(dev) => {
+                staged = QMatMul::from_qtensor(crate::qflux::copy_qtensor(q, dev)?)?;
+                &staged
+            }
+            QMatMul::Tensor(t) if !t.device().same_device(dev) => {
+                staged = QMatMul::Tensor(t.to_device(dev)?);
+                &staged
+            }
+            QMatMul::TensorF16(t) if !t.device().same_device(dev) => {
+                staged = QMatMul::TensorF16(t.to_device(dev)?);
                 &staged
             }
             w => w,
@@ -193,6 +203,7 @@ impl Lin {
         dims.push(self.out);
         let y = y.reshape(dims)?;
         Ok(match &self.b {
+            Some(b) if !b.device().same_device(dev) => y.broadcast_add(&b.to_device(dev)?)?,
             Some(b) => y.broadcast_add(b)?,
             None => y,
         })
