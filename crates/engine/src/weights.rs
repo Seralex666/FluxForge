@@ -12,6 +12,15 @@ use candle_nn::var_builder::SimpleBackend;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Plattenzugriffe nacheinander: Greifen viele Threads gleichzeitig auf verschiedene
+/// Stellen einer gemappten Datei zu, springt der Lesekopf einer Festplatte (HDD) ständig
+/// hin und her (gemessen ~20 MB/s statt ~150 MB/s). Deshalb liest immer nur ein Thread
+/// einen Tensor am Stück; Umrechnen und Quantisieren laufen weiter parallel.
+pub fn read_lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    L.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Bekannte Präfixe in Komplett-Checkpoints (Forge/Comfy/diffusers-Konvertierungen).
 const PREFIXES: &[&str] = &[
     "",
@@ -87,14 +96,21 @@ impl PatchedSafetensors {
 
     fn load(&self, name: &str, dtype: DType, dev: &Device) -> Result<Tensor> {
         let full = format!("{}{name}", self.prefix);
-        let mut t = self.st.load(&full, &Device::Cpu)?;
+        let (mut t, scale) = {
+            let _disk = read_lock();
+            let t = self.st.load(&full, &Device::Cpu)?;
+            let scale = full.strip_suffix(".weight").and_then(|stem| {
+                self.st
+                    .load(&format!("{stem}.scale_weight"), &Device::Cpu)
+                    .ok()
+            });
+            (t, scale)
+        };
         // „scaled fp8“ (ComfyUI): echtes Gewicht = fp8-Wert · scale_weight.
-        if let Some(stem) = full.strip_suffix(".weight") {
-            if let Ok(scale) = self.st.load(&format!("{stem}.scale_weight"), &Device::Cpu) {
-                t = t
-                    .to_dtype(DType::F32)?
-                    .broadcast_mul(&scale.to_dtype(DType::F32)?)?;
-            }
+        if let Some(scale) = scale {
+            t = t
+                .to_dtype(DType::F32)?
+                .broadcast_mul(&scale.to_dtype(DType::F32)?)?;
         }
         let t = match self.patches.get(name) {
             Some(ps) if !ps.is_empty() => {

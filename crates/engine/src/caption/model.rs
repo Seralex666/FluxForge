@@ -108,6 +108,8 @@ pub trait Source: Sync {
 
 impl Source for candle_core::safetensors::MmapedSafetensors {
     fn tensor(&self, name: &str) -> Result<Tensor> {
+        // Ein Tensor zur Zeit von der Platte (siehe `weights::read_lock`).
+        let _disk = crate::weights::read_lock();
         self.load(name, &Device::Cpu)
             .with_context(|| format!("Gewicht {name}"))
     }
