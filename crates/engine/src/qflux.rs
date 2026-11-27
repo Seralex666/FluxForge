@@ -479,10 +479,17 @@ impl Rope {
     }
 }
 
+/// Fehlersuche: `FLUXFORGE_ATTN_KEEP_DTYPE=1` rechnet die Attention im Modell-dtype
+/// (bf16) statt in f16 – langsamer, aber ohne f16-Wertebereich (±65504).
+fn attn_keep_dtype() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("FLUXFORGE_ATTN_KEEP_DTYPE").is_ok_and(|v| v.trim() == "1"))
+}
+
 pub(crate) fn attention(q: &Tensor, k: &Tensor, v: &Tensor, pe: &Rope) -> Result<Tensor> {
     let dev = q.device();
     let out_dt = q.dtype();
-    let att_dt = if dev.is_cuda() && out_dt != DType::F32 {
+    let att_dt = if dev.is_cuda() && out_dt != DType::F32 && !attn_keep_dtype() {
         DType::F16
     } else {
         out_dt

@@ -19,6 +19,63 @@ use candle_core::{DType, Device, Module, Result, Tensor, D};
 use candle_nn::{LayerNorm, RmsNorm};
 use std::collections::HashMap;
 
+/// Fehlersuche: `FLUXFORGE_ZTRACE=<n>` protokolliert für die ersten n Modellaufrufe
+/// Betragsmaximum sowie NaN/Inf-Anzahl jeder Zwischenstufe (log::info, „ZTRACE …“).
+mod trace {
+    use candle_core::{DType, Result, Tensor};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    thread_local!(static ACTIVE: Cell<bool> = const { Cell::new(false) });
+
+    fn limit() -> usize {
+        static L: OnceLock<usize> = OnceLock::new();
+        *L.get_or_init(|| {
+            std::env::var("FLUXFORGE_ZTRACE")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0)
+        })
+    }
+
+    /// Zu Beginn eines Modellaufrufs: aktiv, solange das Limit nicht erreicht ist.
+    pub fn begin() {
+        let n = limit();
+        let on = n > 0 && CALLS.fetch_add(1, Ordering::Relaxed) < n;
+        ACTIVE.with(|a| a.set(on));
+        if on {
+            log::info!("ZTRACE ---- Aufruf {}", CALLS.load(Ordering::Relaxed));
+        }
+    }
+
+    pub fn active() -> bool {
+        ACTIVE.with(|a| a.get())
+    }
+
+    pub fn t(label: &str, x: &Tensor) -> Result<()> {
+        if !active() {
+            return Ok(());
+        }
+        let f = x.to_dtype(DType::F32)?;
+        let nan_mask = f.ne(&f)?;
+        let a = f.abs()?;
+        let inf_mask = a.ge(f32::MAX as f64)?;
+        let count = |m: &Tensor| -> Result<f32> { m.to_dtype(DType::F32)?.sum_all()?.to_scalar() };
+        let (nan, inf) = (count(&nan_mask)?, count(&inf_mask)?);
+        let zeros = a.zeros_like()?;
+        let finite = nan_mask.where_cond(&zeros, &inf_mask.where_cond(&zeros, &a)?)?;
+        let max = finite.max_all()?.to_scalar::<f32>()?;
+        let rms = finite.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>()?;
+        let flag = if nan + inf > 0.0 { "  <<<<<<" } else { "" };
+        log::info!(
+            "ZTRACE {label:<34} max {max:>10.3e}  rms {rms:>10.3e}  nan {nan}  inf {inf}{flag}"
+        );
+        Ok(())
+    }
+}
+
 /// Folgen werden auf Vielfache davon aufgefüllt.
 pub const SEQ_MULTI_OF: usize = 32;
 /// Breite der Zeit-Einbettung (adaLN-Eingang).
@@ -188,7 +245,7 @@ impl Block {
         }))
     }
 
-    fn attention(&self, x: &Tensor, rope: &Rope) -> Result<Tensor> {
+    fn attention(&self, x: &Tensor, rope: &Rope, label: &str) -> Result<Tensor> {
         let (b, l, _) = x.dims3()?;
         let qkv = self.qkv.forward(x)?.reshape((b, l, 3, self.heads, ()))?;
         // Norm auf zusammenhängenden Daten (fusionierter Kernel), dann (B, H, L, D).
@@ -198,43 +255,67 @@ impl Block {
         let q = self.q_norm.forward(&q)?.transpose(1, 2)?;
         let k = self.k_norm.forward(&k)?.transpose(1, 2)?;
         let v = v.transpose(1, 2)?;
-        self.out.forward(&qflux::attention(&q, &k, &v, rope)?)
+        if trace::active() {
+            trace::t(&format!("{label} attn.in"), x)?;
+            trace::t(&format!("{label} attn.q"), &q)?;
+            trace::t(&format!("{label} attn.k"), &k)?;
+            trace::t(&format!("{label} attn.v"), &v)?;
+        }
+        let o = qflux::attention(&q, &k, &v, rope)?;
+        trace::t(&format!("{label} attn.sdpa"), &o)?;
+        let o = self.out.forward(&o)?;
+        trace::t(&format!("{label} attn.out"), &o)?;
+        Ok(o)
     }
 
-    fn ffn(&self, x: &Tensor) -> Result<Tensor> {
+    fn ffn(&self, x: &Tensor, label: &str) -> Result<Tensor> {
         let g = self.w1.forward(x)?.silu()?;
         let u = self.w3.forward(x)?;
-        self.w2.forward(&(g * u)?)
+        let gu = (g * u)?;
+        trace::t(&format!("{label} ffn.hidden"), &gu)?;
+        let o = self.w2.forward(&gu)?;
+        trace::t(&format!("{label} ffn.out"), &o)?;
+        Ok(o)
     }
 
-    fn forward(&self, x: &Tensor, rope: &Rope, c: Option<&Tensor>) -> Result<Tensor> {
+    fn forward(&self, x: &Tensor, rope: &Rope, c: Option<&Tensor>, label: &str) -> Result<Tensor> {
         let m = match c {
             Some(c) => self.modulation(c)?,
             None => None,
         };
-        match m {
+        let y = match m {
             Some(m) => {
+                if trace::active() {
+                    trace::t(&format!("{label} mod.scale_msa"), &m.scale_msa)?;
+                    trace::t(&format!("{label} mod.scale_mlp"), &m.scale_mlp)?;
+                }
                 let h = self
                     .attention_norm1
                     .forward(x)?
                     .broadcast_mul(&m.scale_msa)?;
-                let a = self.attention_norm2.forward(&self.attention(&h, rope)?)?;
+                let a = self
+                    .attention_norm2
+                    .forward(&self.attention(&h, rope, label)?)?;
                 let x = (x + a.broadcast_mul(&m.gate_msa)?)?;
                 let h = self.ffn_norm1.forward(&x)?.broadcast_mul(&m.scale_mlp)?;
-                let f = self.ffn_norm2.forward(&self.ffn(&h)?)?;
+                let f = self.ffn_norm2.forward(&self.ffn(&h, label)?)?;
                 x + f.broadcast_mul(&m.gate_mlp)?
             }
             None => {
-                let a = self
-                    .attention_norm2
-                    .forward(&self.attention(&self.attention_norm1.forward(x)?, rope)?)?;
+                let a = self.attention_norm2.forward(&self.attention(
+                    &self.attention_norm1.forward(x)?,
+                    rope,
+                    label,
+                )?)?;
                 let x = (x + a)?;
                 let f = self
                     .ffn_norm2
-                    .forward(&self.ffn(&self.ffn_norm1.forward(&x)?)?)?;
+                    .forward(&self.ffn(&self.ffn_norm1.forward(&x)?, label)?)?;
                 x + f
             }
-        }
+        }?;
+        trace::t(&format!("{label} = x"), &y)?;
+        Ok(y)
     }
 
     fn lins(&self) -> Vec<&Linear> {
@@ -358,6 +439,10 @@ impl ZImage {
     /// Liefert die Modellausgabe (B, 16, H, W) in f32.
     pub fn forward(&self, x: &Tensor, t: &Tensor, cap: &Tensor) -> Result<Tensor> {
         let dt = self.dtype;
+        trace::begin();
+        trace::t("in.latent", x)?;
+        trace::t("in.t", t)?;
+        trace::t("in.cap", cap)?;
         let (b, c, h, w) = x.dims4()?;
         if c != IN_CHANNELS || h % PATCH != 0 || w % PATCH != 0 {
             candle_core::bail!("Z-Image: unpassendes Latent {:?}", x.shape());
@@ -372,6 +457,7 @@ impl ZImage {
         // Zeit-Einbettung (adaLN-Eingang, B × 256).
         let adaln = qflux::timestep_embedding(&t.to_dtype(DType::F32)?, 256, dt)?;
         let adaln = self.t_mlp2.forward(&self.t_mlp0.forward(&adaln)?.silu()?)?;
+        trace::t("adaln", &adaln)?;
 
         // Bild: 2×2-Patches, Merkmal-Reihenfolge (Zeile im Patch, Spalte im Patch, Kanal).
         let patches = x
@@ -380,6 +466,7 @@ impl ZImage {
             .permute((0, 2, 4, 3, 5, 1))?
             .reshape((b, n_img, PATCH * PATCH * c))?;
         let mut img = self.x_embedder.forward(&patches)?;
+        trace::t("img.embed", &img)?;
         if img_pad > 0 {
             let pad = self.x_pad.repeat((b, img_pad, 1))?;
             img = Tensor::cat(&[img, pad], 1)?;
@@ -392,22 +479,23 @@ impl ZImage {
         }
         img_pos.extend(std::iter::repeat_n([0, 0, 0], img_pad));
         let img_rope = self.rope(&img_pos)?;
-        for blk in &self.noise_refiner {
-            img = blk.forward(&img, &img_rope, Some(&adaln))?;
+        for (i, blk) in self.noise_refiner.iter().enumerate() {
+            img = blk.forward(&img, &img_rope, Some(&adaln), &format!("noise_refiner.{i}"))?;
         }
 
         // Text.
         let mut txt = self
             .cap_lin
             .forward(&self.cap_norm.forward(&cap.to_dtype(dt)?.contiguous()?)?)?;
+        trace::t("txt.embed", &txt)?;
         if cap_pad > 0 {
             let pad = self.cap_pad.repeat((b, cap_pad, 1))?;
             txt = Tensor::cat(&[txt, pad], 1)?;
         }
         let cap_pos: Vec<[u32; 3]> = (0..cap_len).map(|i| [(i + 1) as u32, 0, 0]).collect();
         let cap_rope = self.rope(&cap_pos)?;
-        for blk in &self.context_refiner {
-            txt = blk.forward(&txt, &cap_rope, None)?;
+        for (i, blk) in self.context_refiner.iter().enumerate() {
+            txt = blk.forward(&txt, &cap_rope, None, &format!("context_refiner.{i}"))?;
         }
 
         // Gemeinsame Folge [Bild, Text].
@@ -417,18 +505,19 @@ impl ZImage {
             sin: Tensor::cat(&[&img_rope.sin, &cap_rope.sin], 0)?,
         };
         drop((img_rope, cap_rope));
-        for blk in &self.layers {
-            u = blk.forward(&u, &rope, Some(&adaln))?;
+        for (i, blk) in self.layers.iter().enumerate() {
+            u = blk.forward(&u, &rope, Some(&adaln), &format!("layers.{i}"))?;
         }
 
         // Ausgabe: LayerNorm · (1 + scale), Linear auf 2×2×16, nur die echten Bild-Tokens.
         let scale = (self.final_ada.forward(&adaln.silu()?)? + 1.0)?.unsqueeze(1)?;
-        let out = self.final_linear.forward(
-            &self
-                .final_norm
-                .forward(&u.narrow(1, 0, n_img)?)?
-                .broadcast_mul(&scale)?,
-        )?;
+        let normed = self.final_norm.forward(&u.narrow(1, 0, n_img)?)?;
+        if trace::active() {
+            trace::t("final.scale", &scale)?;
+            trace::t("final.norm", &normed)?;
+        }
+        let out = self.final_linear.forward(&normed.broadcast_mul(&scale)?)?;
+        trace::t("final.out", &out)?;
         out.to_dtype(DType::F32)?
             .reshape((b, ht, wt, PATCH, PATCH, c))?
             .permute((0, 5, 1, 3, 2, 4))?
