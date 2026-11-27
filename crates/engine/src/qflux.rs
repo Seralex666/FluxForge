@@ -487,6 +487,21 @@ fn attn_keep_dtype() -> bool {
 }
 
 pub(crate) fn attention(q: &Tensor, k: &Tensor, v: &Tensor, pe: &Rope) -> Result<Tensor> {
+    attention_impl(q, k, v, pe, false)
+}
+
+/// Größter Betrag von v, der ohne Skalierung in die f16-Attention geht (Ausgabe ≤ max |v|).
+const V_F16_LIMIT: f64 = 16384.0;
+
+/// Wie [`attention`], aber v darf den f16-Bereich (±65504) überschreiten: Z-Image Base hat
+/// in tiefen Schichten |v| > 80 000. Die Attention ist linear in v, also wird v auf der GPU
+/// durch s = max(max |v| / 16384, 1) geteilt und das Ergebnis wieder mit s multipliziert
+/// (ohne Warten auf die GPU). Bei kleinem v ist s = 1 und das Ergebnis bitgleich.
+pub(crate) fn attention_wide_v(q: &Tensor, k: &Tensor, v: &Tensor, pe: &Rope) -> Result<Tensor> {
+    attention_impl(q, k, v, pe, true)
+}
+
+fn attention_impl(q: &Tensor, k: &Tensor, v: &Tensor, pe: &Rope, wide_v: bool) -> Result<Tensor> {
     let dev = q.device();
     let out_dt = q.dtype();
     let att_dt = if dev.is_cuda() && out_dt != DType::F32 && !attn_keep_dtype() {
@@ -502,7 +517,18 @@ pub(crate) fn attention(q: &Tensor, k: &Tensor, v: &Tensor, pe: &Rope) -> Result
         ))
     })?;
     let x = prof::time(prof::ATTN, dev, || {
-        scaled_dot_product_attention(&q, &k, &v.to_dtype(att_dt)?.contiguous()?)?.to_dtype(out_dt)
+        if wide_v && att_dt == DType::F16 && v.dtype() != DType::F16 {
+            let v32 = v.to_dtype(DType::F32)?;
+            let s = (v32.abs()?.max_all()? * (1.0 / V_F16_LIMIT))?.maximum(1f64)?;
+            let vs = v32.broadcast_div(&s)?.to_dtype(att_dt)?.contiguous()?;
+            scaled_dot_product_attention(&q, &k, &vs)?
+                .to_dtype(DType::F32)?
+                .broadcast_mul(&s)?
+                .to_dtype(out_dt)
+        } else {
+            scaled_dot_product_attention(&q, &k, &v.to_dtype(att_dt)?.contiguous()?)?
+                .to_dtype(out_dt)
+        }
     })?;
     x.transpose(1, 2)?.flatten_from(2)
 }

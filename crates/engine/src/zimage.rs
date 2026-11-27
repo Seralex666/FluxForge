@@ -261,7 +261,8 @@ impl Block {
             trace::t(&format!("{label} attn.k"), &k)?;
             trace::t(&format!("{label} attn.v"), &v)?;
         }
-        let o = qflux::attention(&q, &k, &v, rope)?;
+        // Z-Image Base: |v| bis über 80 000 – passt nicht in die f16-Attention.
+        let o = qflux::attention_wide_v(&q, &k, &v, rope)?;
         trace::t(&format!("{label} attn.sdpa"), &o)?;
         let o = self.out.forward(&o)?;
         trace::t(&format!("{label} attn.out"), &o)?;
@@ -833,6 +834,46 @@ mod tests {
             err < 1e-4 * scale.max(1.0),
             "max. Abweichung {err} (Skala {scale})"
         );
+        Ok(())
+    }
+
+    /// Nur mit GPU: Attention mit |v| weit über dem f16-Bereich (wie in Z-Image Base)
+    /// gegen dieselbe Rechnung in f32 auf der CPU.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn attention_with_huge_v_on_gpu() -> anyhow::Result<()> {
+        let Ok(gpu) = Device::new_cuda(0) else {
+            eprintln!("keine CUDA-GPU – Test übersprungen");
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let (h, l, d) = (2, 96, 128);
+        let q = Tensor::randn(0f32, 1.0, (1, h, l, d), &cpu)?;
+        let k = Tensor::randn(0f32, 1.0, (1, h, l, d), &cpu)?;
+        let v = (Tensor::randn(0f32, 1.0, (1, h, l, d), &cpu)? * 2.0e5)?;
+        let rope = |dev: &Device| -> anyhow::Result<Rope> {
+            Ok(Rope {
+                cos: Tensor::ones((l, d / 2), DType::F32, dev)?,
+                sin: Tensor::zeros((l, d / 2), DType::F32, dev)?,
+            })
+        };
+        let want = qflux::attention(&q, &k, &v, &rope(&cpu)?)?;
+        let to = |t: &Tensor| -> anyhow::Result<Tensor> {
+            Ok(t.to_dtype(DType::BF16)?.to_device(&gpu)?)
+        };
+        let got = qflux::attention_wide_v(&to(&q)?, &to(&k)?, &to(&v)?, &rope(&gpu)?)?
+            .to_dtype(DType::F32)?
+            .to_device(&cpu)?;
+        let bad = got
+            .ne(&got)?
+            .to_dtype(DType::F32)?
+            .sum_all()?
+            .to_scalar::<f32>()?;
+        assert_eq!(bad, 0.0, "NaN in der Ausgabe");
+        let err = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        let scale = want.abs()?.max_all()?.to_scalar::<f32>()?;
+        eprintln!("große v: max. Abweichung {err} (Skala {scale})");
+        assert!(err < 0.02 * scale, "max. Abweichung {err} (Skala {scale})");
         Ok(())
     }
 
