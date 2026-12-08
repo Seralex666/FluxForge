@@ -117,6 +117,10 @@ pub fn quantize_to_gguf(
     anyhow::ensure!(!names.is_empty(), "keine passenden Tensoren gefunden");
 
     let total = names.len();
+    // In der Reihenfolge der Datei lesen (eine HDD liest dann fast nur am Stück);
+    // die Ausgabe bleibt nach Namen sortiert.
+    let mut order: Vec<usize> = (0..total).collect();
+    order.sort_by_key(|&i| st.position(&names[i]).unwrap_or((usize::MAX, u64::MAX)));
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<QTensor>>> = Mutex::new((0..total).map(|_| None).collect());
@@ -129,10 +133,11 @@ pub fn quantize_to_gguf(
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= total || error.lock().map(|e| e.is_some()).unwrap_or(true) {
+                let j = next.fetch_add(1, Ordering::Relaxed);
+                if j >= total || error.lock().map(|e| e.is_some()).unwrap_or(true) {
                     break;
                 }
+                let i = order[j];
                 let name = &names[i];
                 let r = st
                     .load_f32_cpu(name)

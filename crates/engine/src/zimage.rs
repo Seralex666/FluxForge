@@ -713,10 +713,9 @@ impl TextEncoder {
             .flatten()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_else(Self::qwen3_4b_config);
-        // SAFETY: Dateien werden während des Ladens nicht verändert (memmap).
-        let st = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&files)? };
-        let names: std::collections::HashSet<String> =
-            st.tensors().into_iter().map(|(n, _)| n).collect();
+        // Große Lesezugriffe je Tensor (schnell auch von einer HDD, siehe `DiskTensors`).
+        let st = crate::weights::DiskTensors::open(&files)?;
+        let names: std::collections::HashSet<String> = st.names().cloned().collect();
         let prefix = [
             "model.",
             "",

@@ -315,6 +315,31 @@ impl Engine {
         gpu::release(&self.device);
     }
 
+    /// Vor dem einmaligen Quantisieren: Text-Encoder und Bild-zu-Text-Modell aus dem
+    /// Arbeitsspeicher werfen. Das Quantisieren sammelt bis zu ~10 GB Ergebnisse im RAM;
+    /// mit 32 GB und T5 + Qwen3 + Qwen3-VL daneben wird sonst ausgelagert, und die Platte
+    /// liest nur noch einen Bruchteil. Die Prompt-Ergebnisse bleiben im Cache; die
+    /// Encoder werden beim nächsten neuen Prompt wieder geladen.
+    fn free_ram_for_quantize(&mut self, emit: &mut dyn FnMut(Event)) {
+        let mut freed = Vec::new();
+        if self.text.take().is_some() {
+            freed.push("T5/CLIP");
+        }
+        if self.zenc.take().is_some() {
+            freed.push("Qwen3-4B");
+        }
+        if self.caption.take().is_some() {
+            freed.push("Bild-zu-Text");
+        }
+        if !freed.is_empty() {
+            gpu::release(&self.device);
+            emit(Event::Status(format!(
+                "Arbeitsspeicher fürs Quantisieren freigegeben ({}; wird bei Bedarf neu geladen)",
+                freed.join(", ")
+            )));
+        }
+    }
+
     /// Bild-zu-Text-Modell von der GPU in den Arbeitsspeicher (gibt ~5 GB VRAM frei).
     fn caption_to_ram(&mut self) {
         if let Some(c) = &mut self.caption {
@@ -1113,7 +1138,7 @@ impl Engine {
 
     /// GGUF zum Laden: aus dem Cache oder einmalig quantisieren. `merge`: LoRAs einrechnen.
     fn quantized_file(
-        &self,
+        &mut self,
         path: &Path,
         merge: Option<(&HashMap<String, Vec<lora::Patch>>, &String)>,
         q: candle_core::quantized::GgmlDType,
@@ -1132,7 +1157,7 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments)]
     fn quantized_file_for(
-        &self,
+        &mut self,
         path: &Path,
         probe: &str,
         prefixes: &[&str],
@@ -1155,6 +1180,7 @@ impl Engine {
         if let Some((patches, _)) = merge {
             st.set_patches(patches.clone());
         }
+        self.free_ram_for_quantize(emit);
         emit(Event::Status(format!(
             "Quantisiere {label} nach {q:?} (einmalig für dieses Modell)…"
         )));

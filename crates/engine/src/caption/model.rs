@@ -115,6 +115,12 @@ impl Source for candle_core::safetensors::MmapedSafetensors {
     }
 }
 
+impl Source for crate::weights::DiskTensors {
+    fn tensor(&self, name: &str) -> Result<Tensor> {
+        self.load(name).with_context(|| format!("Gewicht {name}"))
+    }
+}
+
 impl Source for HashMap<String, Tensor> {
     fn tensor(&self, name: &str) -> Result<Tensor> {
         self.get(name)

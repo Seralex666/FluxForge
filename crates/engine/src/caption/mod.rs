@@ -168,9 +168,8 @@ impl Captioner {
             serde_json::from_slice(&std::fs::read(&cfg)?).context("config.json lesen")?;
         let tokenizer = tokenizers::Tokenizer::from_file(&tok)
             .map_err(|e| anyhow::anyhow!("tokenizer.json: {e}"))?;
-        prefetch(&shards);
-        // SAFETY: Dateien werden während des Ladens nicht verändert (memmap).
-        let st = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&shards)? };
+        // Große Lesezugriffe je Tensor (schnell auch von einer HDD, siehe `DiskTensors`).
+        let st = crate::weights::DiskTensors::open(&shards)?;
         let model = Qwen3Vl::load(
             &st,
             cfg,
@@ -291,18 +290,6 @@ impl Captioner {
         self.tokenizer
             .decode(ids, true)
             .map_err(|e| anyhow::anyhow!("Tokenizer: {e}"))
-    }
-}
-
-/// Dateien einmal am Stück lesen: legt sie in den Datei-Cache des Systems, bevor
-/// mehrere Threads kreuz und quer darauf zugreifen (auf einer HDD sonst Suchzeiten).
-fn prefetch(paths: &[PathBuf]) {
-    use std::io::Read;
-    let mut buf = vec![0u8; 16 << 20];
-    for p in paths {
-        if let Ok(mut f) = std::fs::File::open(p) {
-            while matches!(f.read(&mut buf), Ok(n) if n > 0) {}
-        }
     }
 }
 
