@@ -23,7 +23,7 @@ Ordner "cache" an (4–10 GB je Modell).
 
 Voraussetzungen
 ---------------
-* NVIDIA-Grafikkarte (RTX 20xx oder neuer, 8 GB VRAM oder mehr; 12 GB empfohlen)
+* NVIDIA-Grafikkarte (RTX 30xx oder neuer, 8 GB VRAM oder mehr; 12 GB empfohlen)
 * aktueller NVIDIA-Treiber (CUDA 12.8 oder neuer, also Treiber 570+)
 * 32 GB Arbeitsspeicher empfohlen
 

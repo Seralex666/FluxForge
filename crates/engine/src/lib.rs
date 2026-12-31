@@ -917,34 +917,7 @@ impl Engine {
             );
             return Ok(t.clone());
         }
-        let dir = if enc.is_dir() {
-            Some(enc.to_path_buf())
-        } else {
-            enc.parent().map(Path::to_path_buf)
-        };
-        let mut cands = Vec::new();
-        if let Some(d) = &dir {
-            cands.push(d.join("tokenizer.json"));
-            cands.push(d.join("qwen3_tokenizer.json"));
-            if let Some(up) = d.parent() {
-                cands.push(up.join("tokenizer").join("tokenizer.json"));
-            }
-        }
-        let home = fluxforge_core::config::app_home().join("models");
-        cands.push(home.join("qwen3_tokenizer").join("tokenizer.json"));
-        cands.push(
-            home.join("z-image")
-                .join("tokenizer")
-                .join("tokenizer.json"),
-        );
-        let caption = self
-            .paths
-            .caption_model
-            .clone()
-            .or_else(fluxforge_core::config::find_caption_model);
-        if let Some(c) = caption {
-            cands.push(c.join("tokenizer.json"));
-        }
+        let cands = fluxforge_core::downloads::qwen3_tokenizer_candidates(&self.paths, enc);
         cands.into_iter().find(|p| p.is_file()).with_context(|| {
             format!(
                 "tokenizer.json für Qwen3 nicht gefunden (neben {} oder in models\\qwen3_tokenizer)",
@@ -1007,7 +980,9 @@ impl Engine {
 
     /// Qwen3-Features für Z-Image (1, Tokens, 2560) auf der CPU, mit Cache je Prompt.
     fn zconditioning(&mut self, prompt: &str, emit: &mut dyn FnMut(Event)) -> Result<Tensor> {
-        if let Some(c) = self.zcond_cache.get(prompt) {
+        // Eigener Namensraum, sonst kollidiert ein Prompt „flux2|…“ mit FLUX.2.
+        let ckey = format!("zimage|{prompt}");
+        if let Some(c) = self.zcond_cache.get(&ckey) {
             return Ok(c.clone());
         }
         self.ensure_qwen3(emit)?;
@@ -1024,7 +999,7 @@ impl Engine {
         if self.zcond_cache.len() > 16 {
             self.zcond_cache.clear();
         }
-        self.zcond_cache.insert(prompt.to_string(), c.clone());
+        self.zcond_cache.insert(ckey, c.clone());
         Ok(c)
     }
 

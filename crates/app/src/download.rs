@@ -169,14 +169,24 @@ fn fetch(
     } else if status != 206 {
         anyhow::bail!("HTTP {status} für {}", f.url());
     }
-    let len = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-    let total = match (len, f.size) {
-        (Some(l), _) => offset + l,
-        (None, s) => s,
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let len = header("content-length").and_then(|v| v.parse::<u64>().ok());
+    // Bei 206 nennt Content-Length nur den gelieferten Bereich; die
+    // Gesamtgröße steht in „Content-Range: bytes a-b/gesamt“.
+    let range_total = (status == 206)
+        .then(|| header("content-range"))
+        .flatten()
+        .and_then(|v| content_range_total(&v));
+    let total = match (range_total, len, f.size) {
+        (Some(t), _, _) => t,
+        (None, _, s) if s > 0 => s,
+        (None, Some(l), _) => offset + l,
+        (None, None, _) => 0,
     };
     if f.size > 0 && total != f.size {
         log::warn!(
@@ -238,4 +248,21 @@ fn fetch(
         rate,
     });
     Ok(())
+}
+
+/// Gesamtgröße aus „bytes 100-199/1000“ (None bei „*“ oder Unsinn).
+fn content_range_total(v: &str) -> Option<u64> {
+    v.trim().rsplit_once('/')?.1.trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::content_range_total;
+
+    #[test]
+    fn parses_content_range_total() {
+        assert_eq!(content_range_total("bytes 100-199/1000"), Some(1000));
+        assert_eq!(content_range_total("bytes 0-0/*"), None);
+        assert_eq!(content_range_total("kaputt"), None);
+    }
 }

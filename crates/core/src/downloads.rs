@@ -218,7 +218,36 @@ pub fn license(m: ModelKind) -> &'static str {
     }
 }
 
-/// Der Tokenizer ist nur nötig, wenn er nicht neben dem Text-Encoder liegt.
+/// Orte, an denen der Qwen3-Tokenizer ohne eigenen Pfad gesucht wird
+/// (dieselbe Liste nutzt die Engine beim Laden).
+pub fn qwen3_tokenizer_candidates(m: &ModelPaths, enc: &Path) -> Vec<PathBuf> {
+    let dir = if enc.is_dir() {
+        Some(enc.to_path_buf())
+    } else {
+        enc.parent().map(Path::to_path_buf)
+    };
+    let mut cands = Vec::new();
+    if let Some(d) = &dir {
+        cands.push(d.join("tokenizer.json"));
+        cands.push(d.join("qwen3_tokenizer.json"));
+        if let Some(up) = d.parent() {
+            cands.push(up.join("tokenizer").join("tokenizer.json"));
+        }
+    }
+    let home = crate::config::app_home().join("models");
+    cands.push(home.join("qwen3_tokenizer").join("tokenizer.json"));
+    cands.push(home.join("z-image").join("tokenizer").join("tokenizer.json"));
+    if let Some(c) = m
+        .caption_model
+        .clone()
+        .or_else(crate::config::find_caption_model)
+    {
+        cands.push(c.join("tokenizer.json"));
+    }
+    cands
+}
+
+/// Der Tokenizer ist nur nötig, wenn ihn die Engine nicht selbst findet.
 fn tokenizer_found(m: &ModelPaths) -> bool {
     if Slot::Qwen3Tokenizer.present(m) {
         return true;
@@ -226,17 +255,7 @@ fn tokenizer_found(m: &ModelPaths) -> bool {
     let Some(enc) = m.qwen3.as_ref().filter(|p| p.exists()) else {
         return false;
     };
-    let dir = if enc.is_dir() {
-        Some(enc.clone())
-    } else {
-        enc.parent().map(Path::to_path_buf)
-    };
-    dir.is_some_and(|d| {
-        d.join("tokenizer.json").is_file()
-            || d.join("qwen3_tokenizer.json").is_file()
-            || d.parent()
-                .is_some_and(|u| u.join("tokenizer").join("tokenizer.json").is_file())
-    })
+    qwen3_tokenizer_candidates(m, enc).iter().any(|p| p.is_file())
 }
 
 /// Dateien, die für `models` fehlen (jede nur einmal, in Katalog-Reihenfolge).

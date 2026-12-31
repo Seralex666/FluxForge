@@ -1970,9 +1970,18 @@ impl App {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Zielordner:");
-                    let mut s = models_dir.display().to_string();
-                    if ui.text_edit_singleline(&mut s).changed() {
-                        self.cfg.download_dir = Some(PathBuf::from(s));
+                    // Den ungeprüften Eintrag bearbeiten, nicht den aufgelösten
+                    // Pfad, sonst springt halb Getipptes sofort um.
+                    let mut s = self
+                        .cfg
+                        .download_dir
+                        .as_ref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_default();
+                    let edit = egui::TextEdit::singleline(&mut s)
+                        .hint_text(models_dir.display().to_string());
+                    if ui.add(edit).changed() {
+                        self.cfg.download_dir = (!s.trim().is_empty()).then(|| PathBuf::from(s.trim()));
                     }
                     if ui.button("…").clicked() {
                         if let Some(d) = rfd::FileDialog::new().pick_folder() {
