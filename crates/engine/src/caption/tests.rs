@@ -606,3 +606,56 @@ fn encoder_hidden_matches_candle_qwen3() {
     let d = max_diff(&got, &want);
     assert!(d < 1e-4, "Abweichung {d}");
 }
+
+/// FLUX.2-Abgriffe: ohne Auffüllung = `hidden` nach k Schichten; mit Auffüllung bleiben die
+/// echten Tokens unverändert (Maske wie transformers mit attention_mask).
+#[test]
+fn hidden_taps_match_hidden_and_ignore_padding() {
+    let all = tiny_weights(3);
+    let w: HashMap<String, Tensor> = all
+        .into_iter()
+        .filter_map(|(k, v)| {
+            k.strip_prefix("model.language_model.")
+                .map(|r| (format!("model.{r}"), v))
+        })
+        .collect();
+    let tc = model::TextConfig {
+        hidden_size: 32,
+        intermediate_size: 48,
+        num_hidden_layers: 3,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 16,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10000.0,
+        vocab_size: 64,
+        tie_word_embeddings: true,
+        rope_scaling: None,
+    };
+    let opts = LoadOpts {
+        dtype: DType::F32,
+        quant: None,
+    };
+    let dev = Device::Cpu;
+    let load = |n: usize| {
+        let mut e = model::Text::load_encoder(&w, &tc, "model.", n, opts)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        e.norms_to(&dev).unwrap_or_else(|e| panic!("{e:#}"));
+        e
+    };
+    let (e1, e3) = (load(1), load(3));
+    let ids = [1u32, 5, 9, 3, 7];
+    let x = e3.embed(&ids, &dev).unwrap();
+    let taps = e3.hidden_taps(x.clone(), ids.len(), &[1, 3]).unwrap();
+    assert_eq!(taps.dims(), &[1, 5, 64]);
+    let h1 = e1.hidden(x.clone()).unwrap();
+    let h3 = e3.hidden(x).unwrap();
+    assert!(max_diff(&taps.narrow(2, 0, 32).unwrap(), &h1) < 1e-5);
+    assert!(max_diff(&taps.narrow(2, 32, 32).unwrap(), &h3) < 1e-5);
+    // Aufgefüllt auf 8 Tokens (Füll-Id 0): die ersten 5 bleiben gleich.
+    let padded = [1u32, 5, 9, 3, 7, 0, 0, 0];
+    let xp = e3.embed(&padded, &dev).unwrap();
+    let tp = e3.hidden_taps(xp, 5, &[1, 3]).unwrap();
+    assert_eq!(tp.dims(), &[1, 8, 64]);
+    assert!(max_diff(&tp.narrow(1, 0, 5).unwrap(), &taps) < 1e-5);
+}

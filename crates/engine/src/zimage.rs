@@ -767,6 +767,28 @@ impl TextEncoder {
         self.text.hidden(x)
     }
 
+    /// Text-Features für FLUX.2 Klein: Chatvorlage mit leerem Denkblock, auf
+    /// [`crate::flux2::MAX_TEXT_TOKENS`] aufgefüllt, Schichten 9/18/27 aneinandergehängt:
+    /// (1, 512, 3·2560). Liefert zusätzlich die Zahl echter Tokens.
+    pub fn encode_flux2(&self, prompt: &str) -> anyhow::Result<(Tensor, usize)> {
+        use crate::flux2::{chat_prompt, MAX_TEXT_TOKENS, PAD_TOKEN, TEXT_TAPS};
+        let mut ids = self
+            .tokenizer
+            .encode(chat_prompt(prompt), false)
+            .map_err(|e| anyhow::anyhow!("Tokenizer: {e}"))?
+            .get_ids()
+            .to_vec();
+        ids.truncate(MAX_TEXT_TOKENS);
+        let valid = ids.len();
+        let pad = self
+            .tokenizer
+            .token_to_id("<|endoftext|>")
+            .unwrap_or(PAD_TOKEN);
+        ids.resize(MAX_TEXT_TOKENS, pad);
+        let x = self.text.embed(&ids, &self.device)?.to_dtype(self.dtype)?;
+        Ok((self.text.hidden_taps(x, valid, &TEXT_TAPS)?, valid))
+    }
+
     /// Arbeitsspeicher der Matrizen.
     pub fn bytes(&self) -> usize {
         self.text.matrix_bytes()

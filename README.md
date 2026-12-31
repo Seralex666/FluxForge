@@ -1,6 +1,6 @@
 # FluxForge
 
-Schlanke, native **FLUX.1-dev**-Oberfläche in Rust – inspiriert von
+Schlanke, native Oberfläche für **FLUX.1-dev, FLUX.2 Klein 4B und Z-Image** in Rust – inspiriert von
 [Forge WebUI](https://github.com/lllyasviel/stable-diffusion-webui-forge),
 aber konzentriert auf das Wesentliche: eine EXE, kein Python, kein Browser.
 
@@ -19,6 +19,21 @@ aber konzentriert auf das Wesentliche: eine EXE, kein Python, kein Browser.
   Leiste umschalten; Sampling-Werte merkt sich FluxForge je Modell, LoRAs des
   jeweils anderen Modells werden ausgegraut
 
+* **FLUX.2 Klein 4B und Klein Base 4B** (Black Forest Labs, Apache-2.0): 4 Schritte
+  ohne CFG bzw. ~50 Schritte mit CFG; derselbe Text-Encoder Qwen3-4B wie Z-Image, eigene
+  VAE; LoRAs für Klein werden noch nicht unterstützt
+* **Modelle automatisch herunterladen**: Auf einem frischen PC öffnet sich beim Start
+  „Modelle herunterladen“ (auch oben über „⬇ Modelle“). Alles kommt ohne
+  Hugging-Face-Konto von Comfy-Org, city96 und comfyanonymous; abgebrochene Downloads
+  laufen beim nächsten Mal weiter.
+
+## Fertige Windows-Version
+
+Unter [Releases → „FluxForge Test-Build“](https://github.com/Seralex666/FluxForge/releases/tag/test-build)
+liegt nach jedem Push eine ZIP mit `fluxforge.exe` und allen nötigen CUDA-DLLs
+(gebaut von `.github/workflows/windows.yml`). Entpacken, starten, Modelle laden –
+auf dem Ziel-PC braucht es nur einen aktuellen NVIDIA-Treiber (570 oder neuer).
+
 Dokumentation:
 
 * [docs/PARAMETER.md](docs/PARAMETER.md) – **jeder Regler im Detail**
@@ -35,7 +50,10 @@ Dokumentation:
 | VAE | `ae.safetensors` | auch für Z-Image |
 | Z-Image Turbo | `z_image_turbo_bf16.safetensors` (12,3 GB, ComfyUI) oder GGUF | optional; wird einmalig quantisiert (Cache) |
 | Z-Image Base | `z_image_bf16.safetensors` (12,3 GB, ComfyUI) oder GGUF | optional |
-| Qwen3-4B | `qwen_3_4b.safetensors` (8 GB, ComfyUI) oder diffusers-Ordner `text_encoder` | Text-Encoder für Z-Image |
+| Qwen3-4B | `qwen_3_4b.safetensors` (8 GB, ComfyUI) oder diffusers-Ordner `text_encoder` | Text-Encoder für Z-Image und FLUX.2 Klein |
+| FLUX.2 Klein 4B | `flux-2-klein-4b.safetensors` (7,8 GB, Comfy-Org) oder GGUF | wird einmalig nach Q8 quantisiert (~4 GB) |
+| FLUX.2 Klein Base 4B | `flux-2-klein-base-4b.safetensors` (7,8 GB) | optional |
+| FLUX.2-VAE | `flux2-vae.safetensors` (0,3 GB) | nur für FLUX.2, nicht mit `ae.safetensors` tauschbar |
 
 Der Qwen3-Tokenizer (`tokenizer.json`) wird neben dem Text-Encoder, im
 diffusers-Ordner `tokenizer` oder im Bild-zu-Text-Modell (Qwen3-VL, gleicher

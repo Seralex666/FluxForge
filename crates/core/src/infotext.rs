@@ -57,6 +57,7 @@ pub fn create(p: &GenerationParams, seed: u64, extra: &ExtraInfo) -> String {
         ShiftMode::ForgeFixed => {}
         ShiftMode::Dynamic => fields.push(("Shift".into(), "dynamic".into())),
         ShiftMode::Manual(s) => fields.push(("Shift".into(), format!("{s:.3}"))),
+        ShiftMode::Flux2 => fields.push(("Shift".into(), "flux2".into())),
     }
     if p.sampler.is_stochastic() && (p.eta - 1.0).abs() > 1e-4 {
         fields.push(("Eta".into(), trim_float(p.eta)));
@@ -165,6 +166,8 @@ pub fn parse(text: &str, base: &GenerationParams) -> GenerationParams {
                 "Shift" => {
                     p.shift = if v == "dynamic" {
                         ShiftMode::Dynamic
+                    } else if v == "flux2" {
+                        ShiftMode::Flux2
                     } else {
                         v.parse().map(ShiftMode::Manual).unwrap_or(p.shift)
                     }

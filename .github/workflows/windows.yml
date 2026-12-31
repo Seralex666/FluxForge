@@ -1,0 +1,94 @@
+# Baut FluxForge für Windows mit CUDA und legt eine fertige ZIP bereit
+# (fluxforge.exe + die nötigen CUDA-Laufzeit-DLLs). Auf dem Ziel-PC braucht es nur
+# einen aktuellen NVIDIA-Treiber – kein Rust, kein CUDA Toolkit, kein Visual Studio.
+name: Windows-Build
+
+on:
+  push:
+    branches: [main, "claude/**"]
+    paths-ignore: ["docs/**", "**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # PTX für Ampere (RTX 30xx). Neuere Karten (RTX 40xx/50xx) übersetzen es beim Start.
+  CUDA_COMPUTE_CAP: "86"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests (CPU)
+        run: cargo test --release --workspace
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Jimver/cuda-toolkit@v0.2.36
+        id: cuda
+        with:
+          cuda: "12.8.1"
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "nvrtc", "nvrtc_dev"]'
+      # nvcc braucht cl.exe von VS 2022 im PATH.
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cuda-12.8.1-sm86
+      - name: Bauen
+        shell: pwsh
+        run: |
+          nvcc --version
+          cargo build --release --features cuda
+      - name: Paket zusammenstellen
+        shell: pwsh
+        run: |
+          $out = "FluxForge"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item target\release\fluxforge.exe $out\
+          $bin = Join-Path $env:CUDA_PATH "bin"
+          foreach ($pat in "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "curand64_*.dll", "nvrtc64_*.dll", "nvrtc-builtins64_*.dll") {
+            Get-ChildItem $bin -Filter $pat | Where-Object { $_.Name -notlike "*alt*" } | ForEach-Object { Copy-Item $_.FullName $out\ }
+          }
+          Write-Host "Abhängigkeiten der EXE:"
+          dumpbin /dependents "$out\fluxforge.exe"
+          Copy-Item packaging\windows\LIESMICH.txt $out\
+          Copy-Item packaging\windows\FluxForge-starten.bat $out\
+          Get-ChildItem $out | Format-Table Name, Length
+          Compress-Archive -Path $out -DestinationPath FluxForge-windows-cuda.zip -CompressionLevel Optimal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FluxForge-windows-cuda
+          path: FluxForge-windows-cuda.zip
+          retention-days: 30
+      # Neuester Stand als Vorab-Release „test-build“ (immer überschrieben).
+      - name: Release aktualisieren
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: test-build
+          name: FluxForge Test-Build (${{ github.ref_name }})
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          make_latest: false
+          files: FluxForge-windows-cuda.zip
+          body: |
+            Automatischer Windows-Build von `${{ github.ref_name }}` (Commit ${{ github.sha }}).
+
+            **Installation:** ZIP entpacken, `fluxforge.exe` starten. Beim ersten Start bietet
+            FluxForge an, die Modelle herunterzuladen (FLUX.1-dev, FLUX.2 Klein 4B,
+            Z-Image Turbo/Base). Voraussetzung: NVIDIA-Grafikkarte ab RTX 20xx mit aktuellem Treiber.

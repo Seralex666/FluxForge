@@ -1,0 +1,241 @@
+//! Modelle im Hintergrund von Hugging Face laden: fortsetzbar (Range), mit Fortschritt,
+//! abbrechbar. Fertige Dateien werden von `.part` umbenannt und dann eingetragen.
+
+use fluxforge_core::downloads::{part_file, ModelFile};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub enum DlMsg {
+    /// Datei `idx`: `done` von `total` Bytes, aktuelle Rate in Bytes/s.
+    Progress {
+        idx: usize,
+        done: u64,
+        total: u64,
+        rate: f64,
+    },
+    FileDone {
+        idx: usize,
+        path: PathBuf,
+    },
+    Failed(String),
+    Finished,
+    Cancelled,
+}
+
+pub struct Download {
+    pub files: Vec<ModelFile>,
+    pub rx: Receiver<DlMsg>,
+    cancel: Arc<AtomicBool>,
+    /// Je Datei (fertig, gesamt) – vom UI-Thread aus den Nachrichten gepflegt.
+    pub progress: Vec<(u64, u64)>,
+    pub rate: f64,
+    pub current: usize,
+    pub done: Vec<bool>,
+}
+
+impl Download {
+    pub fn start(files: Vec<ModelFile>, dir: PathBuf, ctx: eframe::egui::Context) -> Self {
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        let list = files.clone();
+        std::thread::Builder::new()
+            .name("fluxforge-download".into())
+            .spawn(move || {
+                let send = |m: DlMsg| {
+                    let _ = tx.send(m);
+                    ctx.request_repaint();
+                };
+                match run(&list, &dir, &c, &send) {
+                    Ok(()) => send(DlMsg::Finished),
+                    Err(_) if c.load(Ordering::Relaxed) => send(DlMsg::Cancelled),
+                    Err(e) => send(DlMsg::Failed(format!("{e:#}"))),
+                }
+            })
+            .expect("Thread starten");
+        let n = files.len();
+        Self {
+            progress: files.iter().map(|f| (0, f.size)).collect(),
+            files,
+            rx,
+            cancel,
+            rate: 0.0,
+            current: 0,
+            done: vec![false; n],
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn total(&self) -> (u64, u64) {
+        self.progress
+            .iter()
+            .fold((0, 0), |(d, t), (a, b)| (d + a, t + b))
+    }
+}
+
+fn agent() -> ureq::Agent {
+    use ureq::tls::{RootCerts, TlsConfig};
+    ureq::Agent::config_builder()
+        // Zertifikate aus dem Betriebssystem (Windows-Zertifikatsspeicher; auch Firmen-Proxys).
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_recv_body(None)
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .user_agent("FluxForge")
+        .build()
+        .new_agent()
+}
+
+/// Alle Dateien nacheinander; jede bis zu 5-mal mit Fortsetzen versuchen.
+fn run(
+    files: &[ModelFile],
+    dir: &Path,
+    cancel: &AtomicBool,
+    send: &dyn Fn(DlMsg),
+) -> anyhow::Result<()> {
+    let agent = agent();
+    for (idx, f) in files.iter().enumerate() {
+        let target = f.target(dir);
+        let mut tries = 0;
+        loop {
+            match fetch(&agent, f, &target, idx, cancel, send) {
+                Ok(()) => break,
+                Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+                Err(e) if tries < 4 => {
+                    tries += 1;
+                    log::warn!("Download {} (Versuch {tries}): {e:#}", f.label);
+                    std::thread::sleep(Duration::from_secs(2 * tries));
+                }
+                Err(e) => return Err(e.context(format!("{} laden", f.label))),
+            }
+        }
+        send(DlMsg::FileDone { idx, path: target });
+    }
+    Ok(())
+}
+
+fn fetch(
+    agent: &ureq::Agent,
+    f: &ModelFile,
+    target: &Path,
+    idx: usize,
+    cancel: &AtomicBool,
+    send: &dyn Fn(DlMsg),
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    if let Ok(m) = std::fs::metadata(target) {
+        if m.is_file() && (f.size == 0 || m.len() == f.size) {
+            send(DlMsg::Progress {
+                idx,
+                done: m.len(),
+                total: m.len(),
+                rate: 0.0,
+            });
+            return Ok(());
+        }
+    }
+    if let Some(d) = target.parent() {
+        std::fs::create_dir_all(d).with_context(|| format!("Ordner {}", d.display()))?;
+    }
+    let part = part_file(target);
+    let mut offset = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if f.size > 0 && offset > f.size {
+        offset = 0;
+    }
+    if f.size > 0 && offset == f.size {
+        std::fs::rename(&part, target)?;
+        return Ok(());
+    }
+    let mut req = agent.get(f.url());
+    if offset > 0 {
+        req = req.header("Range", format!("bytes={offset}-"));
+    }
+    let resp = req.call().with_context(|| f.url())?;
+    let status = resp.status().as_u16();
+    if status == 200 {
+        offset = 0; // Server ignoriert Range: von vorn
+    } else if status != 206 {
+        anyhow::bail!("HTTP {status} für {}", f.url());
+    }
+    let len = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let total = match (len, f.size) {
+        (Some(l), _) => offset + l,
+        (None, s) => s,
+    };
+    if f.size > 0 && total != f.size {
+        log::warn!(
+            "{}: Server meldet {total} Bytes, erwartet {} – nehme den Serverwert",
+            f.label,
+            f.size
+        );
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(offset > 0)
+        .truncate(offset == 0)
+        .open(&part)
+        .with_context(|| format!("{}", part.display()))?;
+    let mut reader = resp.into_body().into_reader();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut done = offset;
+    let mut last = Instant::now();
+    let mut last_done = done;
+    let mut rate = 0.0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            file.flush()?;
+            anyhow::bail!("abgebrochen");
+        }
+        let n = reader.read(&mut buf).context("Lesen aus dem Netz")?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .context("Schreiben (Platte voll?)")?;
+        done += n as u64;
+        let dt = last.elapsed().as_secs_f64();
+        if dt >= 0.5 {
+            let r = (done - last_done) as f64 / dt;
+            rate = if rate == 0.0 { r } else { 0.7 * rate + 0.3 * r };
+            last = Instant::now();
+            last_done = done;
+            send(DlMsg::Progress {
+                idx,
+                done,
+                total,
+                rate,
+            });
+        }
+    }
+    file.flush()?;
+    drop(file);
+    if total > 0 && done != total {
+        anyhow::bail!("unvollständig: {done} von {total} Bytes");
+    }
+    std::fs::rename(&part, target)
+        .with_context(|| format!("{} → {}", part.display(), target.display()))?;
+    send(DlMsg::Progress {
+        idx,
+        done,
+        total: done,
+        rate,
+    });
+    Ok(())
+}

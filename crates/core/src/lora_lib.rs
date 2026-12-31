@@ -103,7 +103,7 @@ impl LoraFamily {
     /// Passt die LoRA zum gewählten Modell? Unbekanntes wird nicht ausgegraut.
     pub fn fits(self, m: crate::params::ModelKind) -> bool {
         match self {
-            LoraFamily::Flux => !m.is_zimage(),
+            LoraFamily::Flux => m == crate::params::ModelKind::Flux1Dev,
             LoraFamily::ZImage => m.is_zimage(),
             LoraFamily::Other => false,
             LoraFamily::Unknown => true,

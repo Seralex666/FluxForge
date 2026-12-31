@@ -10,7 +10,6 @@
 
 use crate::{gpu, preview};
 use candle_core::{DType, Device, Tensor};
-use candle_transformers::models::flux::autoencoder::AutoEncoder;
 
 /// Überlappung benachbarter Kacheln in Latent-Pixeln (×8 = Bildpixel).
 pub const OVERLAP: usize = 16;
@@ -210,7 +209,7 @@ fn smaller(p: &Plan, lh: usize, lw: usize, dt: DType) -> Option<Plan> {
 /// Ein Latent (1, 16, lh, lw) dekodieren; bei einem Speicherfehler mit kleineren Kacheln
 /// wiederholen. Ergebnis f32 auf der CPU und der tatsächlich benutzte Plan.
 pub fn decode(
-    vae: &AutoEncoder,
+    vae: &dyn Fn(&Tensor) -> candle_core::Result<Tensor>,
     dev: &Device,
     dt: DType,
     latent: &Tensor,
@@ -218,7 +217,7 @@ pub fn decode(
 ) -> candle_core::Result<(Tensor, Plan)> {
     let l = latent.to_device(dev)?.to_dtype(dt)?;
     let (_, _, lh, lw) = l.dims4()?;
-    let dec = |x: &Tensor| vae.decode(x);
+    let dec = |x: &Tensor| vae(x);
     let mut plan = plan;
     loop {
         match preview::decode_tiled(&dec, &l, (plan.tile_h, plan.tile_w), OVERLAP) {

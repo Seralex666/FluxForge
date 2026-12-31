@@ -9,9 +9,24 @@ use image::RgbImage;
 pub fn approx_rgb(latent: &Tensor) -> Result<Vec<RgbImage>> {
     let latent = latent.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
     let (b, c, h, w) = latent.dims4()?;
-    let factors: Vec<f32> = LATENT_RGB_FACTORS.iter().flatten().copied().collect();
-    let f = Tensor::from_vec(factors, (16, 3), &Device::Cpu)?;
-    let bias = Tensor::new(&LATENT_RGB_BIAS, &Device::Cpu)?;
+    // 16 Kanäle: FLUX.1/Z-Image; 32 Kanäle: FLUX.2 (normiertes Latent, ComfyUI-Faktoren).
+    let (factors, bias): (Vec<f32>, &[f32; 3]) = if c == crate::flux2::LATENT_CHANNELS {
+        (
+            crate::flux2::RGB_FACTORS
+                .iter()
+                .flatten()
+                .copied()
+                .collect(),
+            &crate::flux2::RGB_BIAS,
+        )
+    } else {
+        (
+            LATENT_RGB_FACTORS.iter().flatten().copied().collect(),
+            &LATENT_RGB_BIAS,
+        )
+    };
+    let f = Tensor::from_vec(factors, (c, 3), &Device::Cpu)?;
+    let bias = Tensor::new(bias, &Device::Cpu)?;
     let mut out = Vec::with_capacity(b);
     for i in 0..b {
         let x = latent.get(i)?.reshape((c, h * w))?.t()?; // (HW, 16)

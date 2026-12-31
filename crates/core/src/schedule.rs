@@ -20,12 +20,28 @@ pub const MAX_SHIFT: f64 = 1.15;
 pub const PSEUDO_TIMESTEPS: usize = 10_000;
 
 /// μ (log-Shift) bestimmen.
-pub fn mu_for(shift: ShiftMode, image_seq_len: usize) -> f64 {
+pub fn mu_for(shift: ShiftMode, image_seq_len: usize, steps: usize) -> f64 {
     match shift {
         ShiftMode::ForgeFixed => calculate_shift(MAX_SEQ_LEN),
         ShiftMode::Dynamic => calculate_shift(image_seq_len as f64),
         ShiftMode::Manual(s) => s.max(1e-6).ln(),
+        ShiftMode::Flux2 => flux2_empirical_mu(image_seq_len, steps),
     }
+}
+
+/// FLUX.2 `compute_empirical_mu` (BFL `flux2/sampling.py`): μ aus Bild-Tokens und Schrittzahl.
+pub fn flux2_empirical_mu(image_seq_len: usize, num_steps: usize) -> f64 {
+    let (a1, b1) = (8.738_095_24e-05, 1.898_333_33);
+    let (a2, b2) = (0.000_169_27, 0.456_666_66);
+    let l = image_seq_len as f64;
+    if image_seq_len > 4300 {
+        return a2 * l + b2;
+    }
+    let m200 = a2 * l + b2;
+    let m10 = a1 * l + b1;
+    let a = (m200 - m10) / 190.0;
+    let b = m200 - 200.0 * a;
+    a * num_steps as f64 + b
 }
 
 /// Lineare Interpolation von μ über die Token-Anzahl (diffusers `calculate_shift`).
@@ -231,10 +247,10 @@ mod tests {
 
     #[test]
     fn forge_fixed_mu() {
-        let mu = mu_for(ShiftMode::ForgeFixed, 0);
+        let mu = mu_for(ShiftMode::ForgeFixed, 0, 20);
         assert!((mu - 1.15).abs() < 1e-12);
-        assert!((mu_for(ShiftMode::Dynamic, 256) - 0.5).abs() < 1e-12);
-        assert!((mu_for(ShiftMode::Manual(1.0), 0)).abs() < 1e-12);
+        assert!((mu_for(ShiftMode::Dynamic, 256, 20) - 0.5).abs() < 1e-12);
+        assert!((mu_for(ShiftMode::Manual(1.0), 0, 20)).abs() < 1e-12);
     }
 
     #[test]

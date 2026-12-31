@@ -949,6 +949,80 @@ impl Text {
         Ok(logits.squeeze(0)?.to_dtype(DType::F32)?)
     }
 
+    /// Verborgene Zustände nach `taps[i]` Schichten (`hidden_states[k]` in transformers),
+    /// entlang der Merkmale aneinandergehängt: (1, T, taps·Hidden). Nur die ersten `valid`
+    /// Tokens sind echt, der Rest Auffüllung (Aufmerksamkeit nur auf echte Tokens, wie
+    /// transformers mit `attention_mask`). FLUX.2 Klein: taps 9, 18, 27.
+    pub fn hidden_taps(&self, x: Tensor, valid: usize, taps: &[usize]) -> Result<Tensor> {
+        let (_, t, _) = x.dims3()?;
+        let dev = x.device().clone();
+        let dt = x.dtype();
+        let last = taps.iter().copied().max().unwrap_or(0);
+        if last > self.layers.len() {
+            bail!(
+                "nur {} Schichten geladen, {last} gebraucht",
+                self.layers.len()
+            );
+        }
+        let heads = self.cfg.num_attention_heads;
+        let kvh = self.cfg.num_key_value_heads;
+        let hd = self.cfg.head_dim;
+        let groups = heads / kvh;
+        let pos: Vec<Pos3> = (0..t as u32).map(|i| [i, i, i]).collect();
+        let (cos, sin) = self.rope(&pos, &dev, dt)?;
+        let scale = 1.0 / (hd as f64).sqrt();
+        let valid = valid.clamp(1, t);
+        let m: Vec<f32> = (0..t)
+            .flat_map(|i| {
+                (0..t).map(move |j| {
+                    if j > i || j >= valid {
+                        f32::NEG_INFINITY
+                    } else {
+                        0.0
+                    }
+                })
+            })
+            .collect();
+        let mask = Tensor::from_vec(m, (t, t), &dev)?.repeat((groups, 1))?;
+        let inter = self.cfg.intermediate_size;
+        let mut h = x;
+        let mut outs = Vec::with_capacity(taps.len());
+        for (li, l) in self.layers.iter().enumerate().take(last) {
+            let y = l.in_norm.forward(&h)?;
+            let qkv = l.qkv.forward(&y)?;
+            let q = qkv.narrow(2, 0, heads * hd)?.reshape((1, t, heads, hd))?;
+            let k = qkv
+                .narrow(2, heads * hd, kvh * hd)?
+                .reshape((1, t, kvh, hd))?;
+            let v = qkv
+                .narrow(2, (heads + kvh) * hd, kvh * hd)?
+                .reshape((1, t, kvh, hd))?;
+            let q = l.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
+            let k = l.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
+            let v = v.transpose(1, 2)?.contiguous()?;
+            let q = candle_nn::rotary_emb::rope(&q, &cos, &sin)?;
+            let k = candle_nn::rotary_emb::rope(&k, &cos, &sin)?.squeeze(0)?;
+            let qg = (q * scale)?.reshape((kvh, groups * t, hd))?;
+            let a = attention(&qg, &k, &v.squeeze(0)?, Some(&mask))?
+                .reshape((1, heads, t, hd))?
+                .transpose(1, 2)?
+                .reshape((1, t, heads * hd))?;
+            h = (h + l.o.forward(&a)?)?;
+            let y = l.gate_up.forward(&l.post_norm.forward(&h)?)?;
+            let g = y.narrow(2, 0, inter)?.silu()?;
+            let u = y.narrow(2, inter, inter)?;
+            h = (h + l.down.forward(&(g * u)?)?)?;
+            for (ti, &k) in taps.iter().enumerate() {
+                if k == li + 1 {
+                    outs.push((ti, h.clone()));
+                }
+            }
+        }
+        outs.sort_by_key(|(i, _)| *i);
+        let outs: Vec<Tensor> = outs.into_iter().map(|(_, t)| t).collect();
+        Ok(Tensor::cat(&outs, 2)?)
+    }
+
     /// Verborgener Zustand nach allen geladenen Schichten (ohne Schluss-Norm) für einen
     /// Text ohne Cache: `x` (1, T, Hidden), Positionen 0…T−1, kausale Maske.
     /// Die Gewichte dürfen im Arbeitsspeicher liegen (werden je Schicht hochkopiert);
