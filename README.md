@@ -59,8 +59,12 @@ Der Qwen3-Tokenizer (`tokenizer.json`) wird neben dem Text-Encoder, im
 diffusers-Ordner `tokenizer` oder im Bild-zu-Text-Modell (Qwen3-VL, gleicher
 Wortschatz) gesucht; sonst in den Einstellungen eintragen.
 
-In den Einstellungen „Forge-Ordner“ auf z. B. `D:\_AI\Forge WebUI` setzen und
-„Pfade übernehmen“ klicken – FluxForge sucht die Dateien in `models/`.
+LoRAs kommen in `models/loras` (legt FluxForge beim Start an); weitere Ordner
+lassen sich in den Einstellungen hinzufügen.
+
+Ist Forge schon installiert, spart „Forge-Ordner“ in den Einstellungen den
+Download: Forge-Ordner eintragen und „Pfade übernehmen“ klicken – FluxForge
+sucht die Dateien in dessen `models/`.
 
 ## Bauen (Windows, NVIDIA)
 

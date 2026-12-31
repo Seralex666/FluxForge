@@ -113,6 +113,15 @@ impl App {
             cfg.performance.clone(),
             cc.egui_ctx.clone(),
         );
+        // Fester LoRA-Ordner neben den Modellen, damit ein frischer PC
+        // sofort einen hat: einfach .safetensors hineinkopieren.
+        if cfg.models.lora_dirs.is_empty() {
+            let d = mdir.join("loras");
+            if let Err(e) = std::fs::create_dir_all(&d) {
+                eprintln!("LoRA-Ordner {} nicht anlegbar: {e}", d.display());
+            }
+            cfg.models.lora_dirs.push(d);
+        }
         let loras = lora_lib::scan(&cfg.models.lora_dirs);
         let first_start = ModelKind::ALL
             .iter()
@@ -147,7 +156,7 @@ impl App {
             dl_pick: vec![start_model],
             download: None,
             megapixels: aspect::nearest_megapixels(cfg.last_params.width, cfg.last_params.height),
-            forge_root: r"D:\_AI\Forge WebUI".into(),
+            forge_root: String::new(),
             token_cache: (String::new(), None),
             caption_src: None,
             caption_text: String::new(),
@@ -2011,9 +2020,13 @@ impl App {
                 ui.heading("Modelle");
                 ui.horizontal(|ui| {
                     ui.label("Forge-Ordner:");
-                    ui.text_edit_singleline(&mut self.forge_root);
-                    if ui.button("Pfade übernehmen").on_hover_text("Sucht FLUX, T5, CLIP-L, VAE, Z-Image, Qwen3-4B und LoRA-Ordner in der Forge-Installation").clicked() {
-                        let report = self.cfg.import_forge(Path::new(&self.forge_root));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.forge_root)
+                            .hint_text(r"nur nötig, wenn Forge schon installiert ist"),
+                    );
+                    let has_root = !self.forge_root.trim().is_empty();
+                    if ui.add_enabled(has_root, egui::Button::new("Pfade übernehmen")).on_hover_text("Sucht FLUX, T5, CLIP-L, VAE, Z-Image, Qwen3-4B und LoRA-Ordner in der Forge-Installation").clicked() {
+                        let report = self.cfg.import_forge(Path::new(self.forge_root.trim()));
                         self.log.extend(report);
                         apply_engine = true;
                         rescan = true;

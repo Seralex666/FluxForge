@@ -8,6 +8,8 @@ Start
 2. fluxforge.exe starten (bei Problemen: FluxForge-starten.bat – zeigt das Protokoll).
 3. Beim ersten Start öffnet sich "Modelle herunterladen": Modelle anhaken und laden.
    Ein abgebrochener Download macht beim nächsten Mal dort weiter.
+4. LoRAs (.safetensors) in den Ordner models\loras kopieren, dann in der
+   LoRA-Liste auf den Knopf ⟳ (Ordner neu einlesen) klicken.
 
 Platzbedarf (Download)
 ----------------------
