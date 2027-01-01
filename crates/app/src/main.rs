@@ -9,6 +9,11 @@ mod help;
 mod worker;
 
 fn main() -> eframe::Result {
+    // Für den Build-Test: beweist, dass die EXE ohne CUDA-DLLs bis `main` kommt.
+    if std::env::args().any(|a| a == "--version") {
+        println!("FluxForge {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let log_path = fluxforge_core::config::app_home().join("fluxforge.log");
     init_logging(&log_path);
     install_panic_hook(log_path.clone());
