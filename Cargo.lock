@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "fluxforge"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "fluxforge-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1688,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "fluxforge-engine"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "candle-core",

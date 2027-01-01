@@ -19,6 +19,8 @@ fn main() -> eframe::Result {
     let log_path = fluxforge_core::config::app_home().join("fluxforge.log");
     init_logging(&log_path);
     install_panic_hook(log_path.clone());
+    #[cfg(windows)]
+    crash_filter::install(log_path.clone());
     log::info!("FluxForge {} startet", env!("CARGO_PKG_VERSION"));
     let force_glow = std::env::var("FLUXFORGE_RENDERER")
         .map(|v| v.eq_ignore_ascii_case("glow"))
@@ -95,6 +97,8 @@ fn init_logging(path: &std::path::Path) {
             Ok(())
         }
     }
+    // Das Protokoll des letzten Laufs aufheben (z. B. nach einem Absturz).
+    let _ = std::fs::rename(path, path.with_extension("alt.log"));
     let file = std::fs::File::create(path).ok();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .target(env_logger::Target::Pipe(Box::new(Tee(file))))
@@ -159,4 +163,78 @@ fn run(renderer: eframe::Renderer) -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
     )
+}
+
+/// Native Abstürze (z. B. eine DLL, die sich nicht laden lässt) laufen an Rusts
+/// Panic-Hook vorbei. Dieser Filter schreibt wenigstens Code und Adresse ins
+/// Protokoll und zeigt ein Fenster.
+#[cfg(windows)]
+mod crash_filter {
+    use std::ffi::{c_char, c_void, CStr};
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    static LOG: OnceLock<PathBuf> = OnceLock::new();
+
+    #[repr(C)]
+    struct ExceptionRecord {
+        code: u32,
+        flags: u32,
+        next: *mut ExceptionRecord,
+        address: *mut c_void,
+        n_params: u32,
+        params: [usize; 15],
+    }
+
+    #[repr(C)]
+    struct ExceptionPointers {
+        record: *mut ExceptionRecord,
+        context: *mut c_void,
+    }
+
+    type Filter = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetUnhandledExceptionFilter(f: Option<Filter>) -> Option<Filter>;
+    }
+
+    pub fn install(log: PathBuf) {
+        let _ = LOG.set(log);
+        // SAFETY: Filter ist eine gültige extern-"system"-Funktion.
+        unsafe {
+            SetUnhandledExceptionFilter(Some(filter));
+        }
+    }
+
+    unsafe extern "system" fn filter(p: *mut ExceptionPointers) -> i32 {
+        let mut text = String::from("FluxForge ist abgestürzt (Windows-Ausnahme).");
+        if !p.is_null() && !(*p).record.is_null() {
+            let r = &*(*p).record;
+            text.push_str(&format!("\nCode 0x{:08X} an Adresse {:?}", r.code, r.address));
+            // 0xC06D007E / 0xC06D007F: DLL bzw. Funktion für verzögertes Laden fehlt.
+            if (r.code == 0xC06D_007E || r.code == 0xC06D_007F) && r.n_params >= 1 {
+                let info = r.params[0] as *const usize;
+                // DelayLoadInfo: cb, pidd, ppfn, szDll …
+                if !info.is_null() {
+                    let sz = *info.add(3) as *const c_char;
+                    if !sz.is_null() {
+                        text.push_str(&format!(
+                            "\nDLL nicht ladbar: {}",
+                            CStr::from_ptr(sz).to_string_lossy()
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(path) = LOG.get() {
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+                let _ = writeln!(f, "[ABSTURZ] {}", text.replace('\n', " | "));
+            }
+            text.push_str(&format!("\n\nProtokoll: {}", path.display()));
+        }
+        super::fatal_box(&text);
+        0 // EXCEPTION_CONTINUE_SEARCH: Windows beendet das Programm wie gewohnt.
+    }
 }

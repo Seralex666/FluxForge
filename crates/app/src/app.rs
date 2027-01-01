@@ -1926,6 +1926,7 @@ impl App {
                 }
             }
             Err(e) => {
+                log::error!("{e}");
                 self.log.push(e.clone());
                 self.error = Some(e);
             }
@@ -1980,6 +1981,7 @@ impl App {
                     downloads::human(fluxforge_core::cuda_runtime::total_bytes())
                 );
                 if ui.button(RichText::new(text).strong()).clicked() {
+                    log::info!("CUDA installieren geklickt");
                     self.log.push("Installiere CUDA-Laufzeit…".into());
                     self.cuda_install = Some(CudaInstall::start(
                         fluxforge_core::config::app_home(),

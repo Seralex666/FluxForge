@@ -50,10 +50,20 @@ impl Download {
                     let _ = tx.send(m);
                     ctx.request_repaint();
                 };
+                log::info!("Download: {} Datei(en) nach {}", list.len(), dir.display());
                 match run(&list, &dir, &c, &send) {
-                    Ok(()) => send(DlMsg::Finished),
-                    Err(_) if c.load(Ordering::Relaxed) => send(DlMsg::Cancelled),
-                    Err(e) => send(DlMsg::Failed(format!("{e:#}"))),
+                    Ok(()) => {
+                        log::info!("Download: alles fertig");
+                        send(DlMsg::Finished)
+                    }
+                    Err(_) if c.load(Ordering::Relaxed) => {
+                        log::info!("Download abgebrochen");
+                        send(DlMsg::Cancelled)
+                    }
+                    Err(e) => {
+                        log::error!("Download fehlgeschlagen: {e:#}");
+                        send(DlMsg::Failed(format!("{e:#}")))
+                    }
                 }
             })
             .expect("Thread starten");
@@ -108,6 +118,7 @@ fn run(
     let agent = agent();
     for (idx, f) in files.iter().enumerate() {
         let target = f.target(dir);
+        log::info!("Download: {} von {} nach {}", f.label, f.url(), target.display());
         let mut tries = 0;
         loop {
             match fetch(&agent, &f.url(), f.size, f.label, &target, idx, cancel, send) {
@@ -121,6 +132,7 @@ fn run(
                 Err(e) => return Err(e.context(format!("{} laden", f.label))),
             }
         }
+        log::info!("Download: {} fertig", f.label);
         send(DlMsg::FileDone { idx, path: target });
     }
     Ok(())
@@ -169,6 +181,10 @@ pub(crate) fn fetch(
     }
     let resp = req.call().with_context(|| url.to_string())?;
     let status = resp.status().as_u16();
+    log::info!(
+        "HTTP {status} für {label} (ab Byte {offset}, Länge {:?})",
+        resp.headers().get("content-length").and_then(|v| v.to_str().ok())
+    );
     if status == 200 {
         offset = 0; // Server ignoriert Range: von vorn
     } else if status != 206 {

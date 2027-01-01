@@ -141,8 +141,14 @@ impl CudaInstall {
                 };
                 match install(&home, &c, &send) {
                     Ok(()) => send(DlMsg::Finished),
-                    Err(_) if c.load(Ordering::Relaxed) => send(DlMsg::Cancelled),
-                    Err(e) => send(DlMsg::Failed(format!("{e:#}"))),
+                    Err(_) if c.load(Ordering::Relaxed) => {
+                        log::info!("CUDA-Installation abgebrochen");
+                        send(DlMsg::Cancelled)
+                    }
+                    Err(e) => {
+                        log::error!("CUDA-Installation fehlgeschlagen: {e:#}");
+                        send(DlMsg::Failed(format!("{e:#}")))
+                    }
                 }
             })
             .expect("Thread starten");
@@ -199,6 +205,7 @@ fn install(home: &Path, cancel: &AtomicBool, send: &dyn Fn(DlMsg)) -> anyhow::Re
     let agent = agent();
     for (idx, p) in PACKAGES.iter().enumerate() {
         let wheel = tmp.join(p.file_name());
+        log::info!("CUDA: lade {} ({} Bytes)", p.label, p.size);
         let mut tries = 0;
         loop {
             let res = fetch(&agent, p.url, p.size, p.label, &wheel, idx, cancel, send)
@@ -214,6 +221,7 @@ fn install(home: &Path, cancel: &AtomicBool, send: &dyn Fn(DlMsg)) -> anyhow::Re
                 Err(e) => return Err(e.context(format!("{} laden", p.label))),
             }
         }
+        log::info!("CUDA: {} geprüft, entpacke", p.label);
         extract(&wheel, &dest).with_context(|| format!("{} entpacken", p.label))?;
         let _ = std::fs::remove_file(&wheel);
         send(DlMsg::FileDone {
@@ -224,6 +232,7 @@ fn install(home: &Path, cancel: &AtomicBool, send: &dyn Fn(DlMsg)) -> anyhow::Re
     let _ = std::fs::remove_dir(&tmp);
     let miss = cuda_runtime::missing_dlls(&dest);
     anyhow::ensure!(miss.is_empty(), "nach dem Entpacken fehlen: {}", miss.join(", "));
+    log::info!("CUDA: Installation fertig in {}", dest.display());
     Ok(())
 }
 
@@ -253,7 +262,12 @@ fn verify(path: &Path, p: &CudaPackage) -> anyhow::Result<()> {
 }
 
 /// Nur die gesuchten DLLs aus dem Wheel (ZIP) in `dest` schreiben.
+///
+/// Eine DLL, die schon in gleicher Größe da ist, bleibt liegen: `cudart64_12.dll`
+/// legt die EXE beim Start selbst dort ab und hat sie geladen, Windows lässt sie
+/// dann nicht überschreiben.
 fn extract(wheel: &Path, dest: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
     let mut z = zip::ZipArchive::new(std::fs::File::open(wheel)?)?;
     for i in 0..z.len() {
         let mut e = z.by_index(i)?;
@@ -262,11 +276,25 @@ fn extract(wheel: &Path, dest: &Path) -> anyhow::Result<()> {
             continue;
         };
         let out = dest.join(name);
+        if std::fs::metadata(&out).is_ok_and(|m| m.len() == e.size()) {
+            log::info!("{name} ist schon da, bleibt");
+            continue;
+        }
         let part = dest.join(format!("{name}.part"));
-        let mut w = std::fs::File::create(&part)?;
-        std::io::copy(&mut e, &mut w)?;
+        let mut w = std::fs::File::create(&part).with_context(|| format!("{}", part.display()))?;
+        std::io::copy(&mut e, &mut w).with_context(|| format!("{name} schreiben"))?;
         drop(w);
-        std::fs::rename(&part, &out)?;
+        if let Err(err) = std::fs::rename(&part, &out) {
+            let _ = std::fs::remove_file(&part);
+            if out.is_file() {
+                // In Benutzung (geladen): die vorhandene Fassung behalten.
+                log::warn!("{name} nicht ersetzt ({err}), nutze die vorhandene");
+            } else {
+                return Err(err).with_context(|| format!("{name} ablegen"));
+            }
+        } else {
+            log::info!("{name} entpackt");
+        }
     }
     Ok(())
 }
