@@ -106,7 +106,7 @@ jobs:
           prerelease: true
           make_latest: false
           files: fluxforge.exe
-          body_path: packaging/windows/RELEASE.md
+          body_path: packaging/windows/release-notes.txt
       - name: Alte ZIP aus test-build entfernen
         if: github.ref_type == 'branch'
         shell: bash
@@ -136,4 +136,4 @@ jobs:
           prerelease: false
           make_latest: true
           files: fluxforge.exe
-          body_path: packaging/windows/RELEASE.md
+          body_path: packaging/windows/release-notes.txt

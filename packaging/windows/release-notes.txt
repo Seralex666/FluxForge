@@ -1,0 +1,73 @@
+## FluxForge – Bilder aus Text, lokal auf deiner Grafikkarte
+
+FluxForge ist eine schlanke Windows-App zum Erzeugen von Bildern mit **FLUX.1-dev**,
+**FLUX.2 Klein 4B** und **Z-Image**. Angelehnt an Forge WebUI, aber als eine einzige EXE:
+kein Python, kein Browser, keine Installation. Alles läuft auf dem eigenen PC, ohne Konto
+und ohne Internet beim Malen.
+
+### Modelle
+
+| Modell | Stärke | Schritte |
+|---|---|---|
+| FLUX.1-dev | hohe Bildqualität, große LoRA-Auswahl | ~20 |
+| FLUX.2 Klein 4B | sehr schnell | 4 |
+| FLUX.2 Klein Base 4B | mehr Kontrolle, mit CFG | ~50 |
+| Z-Image Turbo | schnell, fotorealistisch | ~8 |
+| Z-Image Base | mehr Kontrolle, mit CFG | ~30 |
+
+Oben in der Leiste umschalten. FluxForge merkt sich die Sampling-Werte je Modell.
+
+### Was die App kann
+
+* Alle wichtigen Regler wie in Forge, mit denselben Standardwerten (Sampler, Scheduler,
+  Schritte, CFG, Seed, Größe), Seitenverhältnis-Knöpfe mit Megapixel-Wahl
+* **Live-Vorschau** beim Rechnen, Batch, Abbrechen und Überspringen
+* **LoRA-Browser** mit Vorschaubildern, Trigger-Wörtern und Gewichtsreglern
+  (FLUX.1 und Z-Image; für Klein noch nicht)
+* **Bild → Prompt**: beschreibt ein vorhandenes Bild als Prompt (Qwen3-VL)
+* PNGs speichern alle Einstellungen im Forge-Format; PNGs aus Forge oder FluxForge per
+  Drag & Drop wieder einlesen
+* Modelle aus einer bestehenden Forge-Installation übernehmen (spart den Download)
+* **Alles wird automatisch geladen**: CUDA und Modelle aus der App heraus, mit Fortschritt;
+  ein abgebrochener Download macht beim nächsten Mal weiter
+
+### Download und erster Start
+
+1. `fluxforge.exe` herunterladen und in einen eigenen Ordner legen, am besten auf einer SSD
+   mit viel Platz (z. B. `D:\FluxForge`).
+2. Starten. Meldet Windows „Der Computer wurde durch Windows geschützt“: **Weitere
+   Informationen → Trotzdem ausführen** (die EXE ist nicht signiert).
+3. Im Fenster „Modelle herunterladen“ oben **CUDA installieren** klicken (einmalig, rund
+   700 MB, offizielle NVIDIA-Pakete mit Prüfsumme).
+4. Modelle anhaken und laden. Danach Prompt eingeben und **Generieren**.
+
+Neben der EXE legt FluxForge an: `cuda\`, `models\` (LoRAs in `models\loras`), `cache\`,
+`outputs\`, `fluxforge.toml` (Einstellungen) und `fluxforge.log` (Protokoll).
+
+**Platzbedarf:** FLUX.2 Klein ca. 16 GB, Z-Image Turbo ca. 21 GB (Text-Encoder wird mit Klein
+geteilt), FLUX.1-dev ca. 15 GB. Beim ersten Laden eines Modells kommt eine quantisierte Kopie
+im Ordner `cache` dazu (4–10 GB je Modell).
+
+### Voraussetzungen
+
+* Windows 10/11, 64 Bit
+* NVIDIA-Grafikkarte ab RTX 30xx mit 8 GB VRAM (12 GB empfohlen), Treiber 570 oder neuer
+* 32 GB Arbeitsspeicher empfohlen
+
+Ohne NVIDIA-Karte startet die App und lässt sich ansehen, rechnet aber nur auf dem
+Prozessor (sehr langsam). Andere Grafikkarten (Vulkan) folgen in einem späteren Release.
+
+### Neu in dieser Version
+
+* Download ist nur noch die EXE (88 MB statt 695 MB ZIP); CUDA wird aus der App heraus
+  nachinstalliert
+* Startet jetzt auch auf PCs ohne NVIDIA-Karte oder ohne installiertes CUDA (v0.2.0 beendete
+  sich dort sofort ohne Meldung)
+* Protokolldatei `fluxforge.log` und Fehlerfenster bei Problemen
+* Keine Visual-C++-Laufzeit mehr nötig
+* Fester LoRA-Ordner `models\loras`, Forge-Ordner-Feld nur noch bei Bedarf
+
+### Lizenzen
+
+FLUX.1-dev: FLUX.1 [dev] Non-Commercial License (Black Forest Labs). FLUX.2 Klein und
+Z-Image: Apache-2.0. CUDA-Bibliotheken: NVIDIA CUDA Toolkit EULA.
