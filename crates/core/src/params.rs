@@ -113,16 +113,28 @@ pub enum ModelKind {
     ZImageTurbo,
     /// Z-Image (Basis): 28–50 Schritte mit echter CFG und Negativ-Prompt.
     ZImageBase,
+    /// FLUX.2 [klein] 4B (Black Forest Labs, Apache-2.0): destilliert, 4 Schritte, ohne CFG.
+    Flux2Klein,
+    /// FLUX.2 [klein] Base 4B: nicht destilliert, ~50 Schritte mit echter CFG.
+    Flux2KleinBase,
 }
 
 impl ModelKind {
-    pub const ALL: [ModelKind; 3] = [Self::Flux1Dev, Self::ZImageTurbo, Self::ZImageBase];
+    pub const ALL: [ModelKind; 5] = [
+        Self::Flux1Dev,
+        Self::Flux2Klein,
+        Self::Flux2KleinBase,
+        Self::ZImageTurbo,
+        Self::ZImageBase,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Flux1Dev => "FLUX.1-dev",
             Self::ZImageTurbo => "Z-Image Turbo",
             Self::ZImageBase => "Z-Image Base",
+            Self::Flux2Klein => "FLUX.2 Klein 4B",
+            Self::Flux2KleinBase => "FLUX.2 Klein Base 4B",
         }
     }
 
@@ -134,6 +146,20 @@ impl ModelKind {
 
     pub fn is_zimage(self) -> bool {
         matches!(self, Self::ZImageTurbo | Self::ZImageBase)
+    }
+
+    pub fn is_flux2(self) -> bool {
+        matches!(self, Self::Flux2Klein | Self::Flux2KleinBase)
+    }
+
+    /// Nutzt Qwen3-4B als Text-Encoder (Z-Image und FLUX.2 Klein).
+    pub fn uses_qwen3(self) -> bool {
+        self.is_zimage() || self.is_flux2()
+    }
+
+    /// Kann LoRAs laden (FLUX.2 Klein noch nicht).
+    pub fn supports_loras(self) -> bool {
+        !self.is_flux2()
     }
 
     /// Hat das Modell eine eingebaute („destillierte“) Guidance (nur FLUX.1-dev)?
@@ -170,6 +196,19 @@ impl ModelKind {
                 shift: ShiftMode::Manual(6.0),
                 ..base
             },
+            // BFL-Referenz (`flux2/util.py`): Klein 4 Schritte ohne CFG, Base 50 Schritte
+            // mit CFG 4; Shift wie dort aus Bildgröße und Schrittzahl.
+            Self::Flux2Klein => SamplingPreset {
+                steps: 4,
+                shift: ShiftMode::Flux2,
+                ..base
+            },
+            Self::Flux2KleinBase => SamplingPreset {
+                steps: 50,
+                cfg_scale: 4.0,
+                shift: ShiftMode::Flux2,
+                ..base
+            },
         }
     }
 }
@@ -201,6 +240,8 @@ pub enum ShiftMode {
     Dynamic,
     /// Eigener Shift-Wert (exp(μ)). 1,0 = kein Shift.
     Manual(f64),
+    /// FLUX.2: μ empirisch aus Bild-Tokens und Schrittzahl (`compute_empirical_mu`).
+    Flux2,
 }
 
 /// Vollständige Beschreibung eines Generierungsauftrags.

@@ -67,6 +67,7 @@ fn main() -> Result<()> {
             ..Default::default()
         },
         loras: vec![],
+        references: vec![],
     };
     if with_flux {
         println!("FLUX vorher:");

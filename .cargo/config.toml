@@ -1,0 +1,4 @@
+# Windows: Visual-C++-Laufzeit statisch einbinden, damit fluxforge.exe auch auf
+# einem frischen PC ohne „VC++ Redistributable“ startet.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

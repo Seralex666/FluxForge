@@ -14,6 +14,8 @@
 pub mod aspect;
 pub mod caption;
 pub mod config;
+pub mod cuda_runtime;
+pub mod downloads;
 pub mod filename;
 pub mod imageio;
 pub mod infotext;

@@ -2,10 +2,11 @@
 //!
 //! ```powershell
 //! cargo run --release --features cuda -p fluxforge-engine --example generate -- `
-//!     <fluxforge.toml> <flux|turbo|base> "<prompt>" [optionen]
+//!     <fluxforge.toml> <flux|turbo|base|klein|kleinbase> "<prompt>" [optionen]
 //! ```
 //! Optionen: `--neg <text>` · `--steps <n>` · `--cfg <x>` · `--size <B>x<H>` ·
-//! `--seed <n>` · `--count <n>` · `--out <ordner>` · `--lora <datei>[:gewicht]` (mehrfach).
+//! `--seed <n>` · `--count <n>` · `--out <ordner>` · `--lora <datei>[:gewicht]` (mehrfach) ·
+//! `--ref <bild>` (Referenzbild, nur FLUX.2, bis zu 4-mal).
 //! Sonst gelten die empfohlenen Werte des Modells. Gespeichert wird als PNG mit
 //! Forge-Infotext (Standard: `zimage_test` neben der Konfiguration); Zeiten und
 //! Statusmeldungen stehen in der Konsole.
@@ -23,12 +24,15 @@ fn main() -> Result<()> {
     log::set_logger(&LOGGER).ok();
     log::set_max_level(log::LevelFilter::Info);
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "Aufruf: generate <fluxforge.toml> <flux|turbo|base> \"<prompt>\" [optionen]";
+    let usage =
+        "Aufruf: generate <fluxforge.toml> <flux|turbo|base|klein|kleinbase> \"<prompt>\" [optionen]";
     let cfg_path = PathBuf::from(args.first().context(usage)?);
     let model = match args.get(1).map(|s| s.to_lowercase()).as_deref() {
         Some("flux") => ModelKind::Flux1Dev,
         Some("turbo") => ModelKind::ZImageTurbo,
         Some("base") => ModelKind::ZImageBase,
+        Some("klein") => ModelKind::Flux2Klein,
+        Some("kleinbase") => ModelKind::Flux2KleinBase,
         _ => bail!("{usage}"),
     };
     let prompt = args.get(2).context(usage)?.clone();
@@ -46,6 +50,7 @@ fn main() -> Result<()> {
         .unwrap_or(Path::new("."))
         .join("zimage_test");
     let mut loras = Vec::new();
+    let mut references = Vec::new();
     let mut it = args[3..].iter();
     while let Some(flag) = it.next() {
         let mut val = || it.next().with_context(|| format!("Wert für {flag} fehlt"));
@@ -56,6 +61,11 @@ fn main() -> Result<()> {
             "--seed" => p.seed = val()?.parse()?,
             "--count" => p.batch_count = val()?.parse()?,
             "--out" => out = PathBuf::from(val()?),
+            "--ref" => {
+                let v = val()?;
+                let img = image::open(v).with_context(|| format!("Referenzbild {v}"))?;
+                references.push(std::sync::Arc::new(img.to_rgb8()));
+            }
             "--size" => {
                 let v = val()?;
                 let (w, h) = v.split_once('x').context("--size z. B. 1024x1024")?;
@@ -111,6 +121,7 @@ fn main() -> Result<()> {
         prompt,
         params: p.clone(),
         loras,
+        references,
     };
     let extra = ExtraInfo {
         model_name: cfg

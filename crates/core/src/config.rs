@@ -79,6 +79,12 @@ pub struct ModelPaths {
     /// `tokenizer.json` von Qwen3. Leer = neben dem Text-Encoder bzw. vom
     /// Bild-zu-Text-Modell (gleiches Vokabular).
     pub qwen3_tokenizer: Option<PathBuf>,
+    /// FLUX.2 Klein 4B Transformer (`flux-2-klein-4b.safetensors` oder `.gguf`).
+    pub flux2_klein: Option<PathBuf>,
+    /// FLUX.2 Klein Base 4B Transformer.
+    pub flux2_klein_base: Option<PathBuf>,
+    /// VAE von FLUX.2 (`flux2-vae.safetensors`, 32 Kanäle) – nicht die FLUX.1-VAE.
+    pub flux2_vae: Option<PathBuf>,
 }
 
 impl ModelPaths {
@@ -87,6 +93,8 @@ impl ModelPaths {
         use crate::params::ModelKind::*;
         match m {
             Flux1Dev => &self.flux,
+            Flux2Klein => &self.flux2_klein,
+            Flux2KleinBase => &self.flux2_klein_base,
             ZImageTurbo => &self.zimage_turbo,
             ZImageBase => &self.zimage_base,
         }
@@ -219,6 +227,19 @@ pub struct AppConfig {
     pub ui: UiSettings,
     /// Zuletzt benutzte Sampling-Werte je Modell (für den Modellwechsel).
     pub presets: Vec<crate::params::SamplingPreset>,
+    /// Zielordner für heruntergeladene Modelle. Leer = `models` im Programmordner.
+    pub download_dir: Option<PathBuf>,
+}
+
+impl AppConfig {
+    /// Ordner für heruntergeladene Modelle (absolut).
+    pub fn models_dir(&self) -> PathBuf {
+        resolve(
+            self.download_dir
+                .as_deref()
+                .unwrap_or_else(|| Path::new("models")),
+        )
+    }
 }
 
 /// Bereiche der linken Seite (Tabs).

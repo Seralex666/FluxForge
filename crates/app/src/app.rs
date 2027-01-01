@@ -1,6 +1,8 @@
 //! Hauptfenster: links Tabs (Prompt, Sampling, LoRAs, Bild → Prompt) mit festem
 //! „Generieren“ unten, in der Mitte Bild + Galerie.
 
+use crate::cuda_setup::{self, CudaInstall, CudaState};
+use crate::download::{DlMsg, Download};
 use crate::help;
 use crate::worker::{Command, Message, Worker};
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
@@ -12,7 +14,7 @@ use fluxforge_core::lora_lib::{self, LoraEntry};
 use fluxforge_core::params::{
     limits, GenerationParams, ModelKind, SamplerKind, SchedulerKind, ShiftMode,
 };
-use fluxforge_core::{aspect, filename, imageio, infotext, prompt, schedule};
+use fluxforge_core::{aspect, downloads, filename, imageio, infotext, prompt, schedule};
 use fluxforge_engine::{text::TextEncoders, Event, Job, LoraSpec};
 use image::RgbImage;
 use std::collections::HashMap;
@@ -24,6 +26,13 @@ use std::time::Instant;
 struct CaptionSource {
     name: String,
     image: RgbImage,
+    tex: TextureHandle,
+}
+
+/// Referenzbild für FLUX.2 (Bild + Vorschau-Textur).
+struct RefSource {
+    name: String,
+    image: std::sync::Arc<RgbImage>,
     tex: TextureHandle,
 }
 
@@ -81,6 +90,22 @@ pub struct App {
     caption_busy: Option<Instant>,
     /// Bereich des Bild-→-Prompt-Abschnitts (für Drag & Drop).
     caption_rect: Option<egui::Rect>,
+    /// Referenzbild für FLUX.2 (wird mit jedem Auftrag geschickt, solange gesetzt).
+    reference: Option<RefSource>,
+    /// Bereich des Referenzbild-Abschnitts (für Drag & Drop).
+    reference_rect: Option<egui::Rect>,
+    /// Fenster „Modelle herunterladen“.
+    show_downloads: bool,
+    /// Im Download-Fenster angehakte Modelle.
+    dl_pick: Vec<ModelKind>,
+    /// Einzeln angehakte Dateien (z. B. nur T5, CLIP-L, VAE).
+    dl_extra: Vec<downloads::Slot>,
+    /// Laufender Download.
+    download: Option<Download>,
+    /// CUDA-Laufzeit: gefunden, fehlt oder kein NVIDIA-Treiber.
+    cuda: CudaState,
+    /// Laufende CUDA-Installation.
+    cuda_install: Option<CudaInstall>,
 }
 
 impl App {
@@ -98,15 +123,31 @@ impl App {
             // z. B. <projekt>/models/qwen3-vl-4b-instruct
             cfg.models.caption_model = fluxforge_core::config::find_caption_model();
         }
+        // Schon heruntergeladene Modelle (z. B. nach einem Abbruch) eintragen.
+        let mdir = cfg.models_dir();
+        let worker_paths_note = downloads::adopt_existing(&mut cfg.models, &mdir);
+        // Vor der Engine: CUDA nur freischalten, wenn Treiber und DLLs da sind.
+        let cuda = cuda_setup::activate(&fluxforge_core::config::app_home());
+        log::info!("{}", cuda.text());
         let worker = Worker::spawn(
             cfg.models.clone(),
             cfg.performance.clone(),
             cc.egui_ctx.clone(),
         );
+        // Fester LoRA-Ordner neben den Modellen, damit ein frischer PC
+        // sofort einen hat: einfach .safetensors hineinkopieren.
+        if cfg.models.lora_dirs.is_empty() {
+            let d = mdir.join("loras");
+            if let Err(e) = std::fs::create_dir_all(&d) {
+                eprintln!("LoRA-Ordner {} nicht anlegbar: {e}", d.display());
+            }
+            cfg.models.lora_dirs.push(d);
+        }
         let loras = lora_lib::scan(&cfg.models.lora_dirs);
         let first_start = ModelKind::ALL
             .iter()
             .all(|&k| cfg.models.transformer(k).is_none());
+        let start_model = cfg.last_params.model;
         Self {
             worker,
             device: "startet…".into(),
@@ -120,16 +161,33 @@ impl App {
             live: None,
             progress: Progress::default(),
             job: None,
-            log: vec![format!("Konfiguration: {}", cfg_path.display())],
+            log: {
+                let mut l = vec![format!("Konfiguration: {}", cfg_path.display())];
+                if worker_paths_note > 0 {
+                    l.push(format!(
+                        "{worker_paths_note} heruntergeladene Modelldatei(en) eingetragen"
+                    ));
+                }
+                l
+            },
             error: None,
-            show_settings: first_start,
+            show_settings: false,
+            // Frischer PC: gleich anbieten, das gewählte Modell zu laden.
+            show_downloads: first_start || cuda == CudaState::Missing,
+            dl_pick: vec![start_model],
+            dl_extra: Vec::new(),
+            download: None,
+            cuda,
+            cuda_install: None,
             megapixels: aspect::nearest_megapixels(cfg.last_params.width, cfg.last_params.height),
-            forge_root: r"D:\_AI\Forge WebUI".into(),
+            forge_root: String::new(),
             token_cache: (String::new(), None),
             caption_src: None,
             caption_text: String::new(),
             caption_busy: None,
             caption_rect: None,
+            reference: None,
+            reference_rect: None,
             cfg,
             cfg_path,
         }
@@ -153,10 +211,24 @@ impl App {
         let p = self.cfg.last_params.sanitized();
         self.cfg.last_params = p.clone();
         let m = &self.cfg.models;
+        if !downloads::missing(m, &[p.model]).is_empty() {
+            self.error = Some(format!(
+                "Für {} fehlen noch Dateien – im Fenster „Modelle herunterladen“ laden oder unter \
+                 Einstellungen → Modelle eintragen.",
+                p.model.label()
+            ));
+            if !self.dl_pick.contains(&p.model) {
+                self.dl_pick.push(p.model);
+            }
+            self.show_downloads = true;
+            return;
+        }
         let missing = if m.transformer(p.model).is_none() {
             Some(p.model.label())
-        } else if p.model.is_zimage() && m.qwen3.is_none() {
-            Some("Qwen3-4B (Text-Encoder für Z-Image)")
+        } else if p.model.uses_qwen3() && m.qwen3.is_none() {
+            Some("Qwen3-4B (Text-Encoder für Z-Image/FLUX.2)")
+        } else if p.model.is_flux2() && m.flux2_vae.is_none() {
+            Some("FLUX.2-VAE (flux2-vae.safetensors)")
         } else {
             None
         };
@@ -208,6 +280,13 @@ impl App {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
         extra.model_name = Some(model_name.clone());
+        let references: Vec<_> = match (&self.reference, p.model.is_flux2()) {
+            (Some(r), true) => {
+                extra.reference = Some(r.name.clone());
+                vec![r.image.clone()]
+            }
+            _ => Vec::new(),
+        };
         self.job = Some(RunningJob {
             params: p.clone(),
             clean_prompt: parsed.text.clone(),
@@ -223,6 +302,7 @@ impl App {
             prompt: parsed.text,
             params: p,
             loras: specs,
+            references,
         }));
     }
 
@@ -384,6 +464,17 @@ impl App {
             }
             return;
         }
+        // Über dem Referenzbild-Abschnitt (FLUX.2): als Referenz verwenden.
+        let over_ref = match (self.reference_rect, ctx.input(|i| i.pointer.hover_pos())) {
+            (Some(r), Some(pos)) => r.contains(pos),
+            _ => false,
+        };
+        if over_ref {
+            if let Some(p) = dropped.first() {
+                self.load_reference(ctx, p);
+            }
+            return;
+        }
         for p in dropped {
             match imageio::read_png_infotext(&p) {
                 Ok(Some(t)) => {
@@ -401,19 +492,126 @@ impl App {
     }
 
     fn set_caption_image(&mut self, ctx: &egui::Context, name: String, image: RgbImage) {
-        // Vorschau klein halten (Textur), das Modell bekommt das volle Bild.
-        let thumb = image::imageops::thumbnail(
-            &image,
-            image.width().min(384),
-            ((image.height() as u64 * image.width().min(384) as u64) / image.width().max(1) as u64)
-                .max(1) as u32,
-        );
-        let ci = ColorImage::from_rgb(
-            [thumb.width() as usize, thumb.height() as usize],
-            thumb.as_raw(),
-        );
-        let tex = ctx.load_texture("caption-src", ci, TextureOptions::LINEAR);
+        let tex = thumb_texture(ctx, "caption-src", &image);
         self.caption_src = Some(CaptionSource { name, image, tex });
+    }
+
+    fn set_reference(&mut self, ctx: &egui::Context, name: String, image: RgbImage) {
+        let (w, h) = image.dimensions();
+        if w < 64 || h < 64 || w > 8 * h || h > 8 * w {
+            self.error = Some(format!(
+                "Referenzbild {name}: {w}×{h} geht nicht (mindestens 64 px je Seite, höchstens 8:1)"
+            ));
+            return;
+        }
+        let tex = thumb_texture(ctx, "reference", &image);
+        self.reference = Some(RefSource {
+            name,
+            image: std::sync::Arc::new(image),
+            tex,
+        });
+    }
+
+    fn load_reference(&mut self, ctx: &egui::Context, p: &Path) {
+        match image::open(p) {
+            Ok(img) => {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.set_reference(ctx, name, img.to_rgb8());
+            }
+            Err(e) => self.error = Some(format!("{}: {e}", p.display())),
+        }
+    }
+
+    /// Abschnitt „Referenzbild“ im Prompt-Tab (nur FLUX.2).
+    fn ui_reference(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let resp = ui.scope(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Referenzbild").strong())
+                    .on_hover_text(help::REFERENCE);
+                ui.label(RichText::new("optional").small().weak());
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("📂 Bild wählen…")
+                    .on_hover_text(help::REFERENCE_PICK)
+                    .clicked()
+                {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Bilder", &["png", "jpg", "jpeg", "webp", "bmp"])
+                        .pick_file()
+                    {
+                        self.load_reference(&ctx, &p);
+                    }
+                }
+                let sel = self.selected.and_then(|i| self.gallery.get(i));
+                if ui
+                    .add_enabled(sel.is_some(), egui::Button::new("⬇ Galeriebild"))
+                    .on_hover_text("Das in der Mitte ausgewählte Bild als Referenz nehmen – zum Weiterbearbeiten")
+                    .clicked()
+                {
+                    if let Some(it) = sel {
+                        let (name, img) = (format!("Galeriebild (Seed {})", it.seed), it.image.clone());
+                        self.set_reference(&ctx, name, img);
+                    }
+                }
+                if self.reference.is_some() {
+                    if ui
+                        .button("▭ Seitenverhältnis")
+                        .on_hover_text(help::REFERENCE_ASPECT)
+                        .clicked()
+                    {
+                        if let Some(r) = &self.reference {
+                            let (rw, rh) = r.image.dimensions();
+                            // Pixelzahl der aktuellen Ausgabe behalten (nicht die MP-Stufe:
+                            // die folgt den Schiebereglern nicht).
+                            let p = self.params();
+                            let px = p.width as f64 * p.height as f64;
+                            (p.width, p.height) =
+                                aspect::fit_ratio(rw, rh, px, limits::SIZE_MIN, limits::SIZE_MAX);
+                        }
+                    }
+                    if ui.button("✖ Entfernen").on_hover_text("Ohne Referenzbild rechnen").clicked() {
+                        self.reference = None;
+                    }
+                }
+            });
+            match &self.reference {
+                Some(r) => {
+                    let size = r.tex.size_vec2();
+                    let scale = (ui.available_width() / size.x).min(220.0 / size.y).min(1.0);
+                    ui.image((r.tex.id(), size * scale));
+                    let (w, h) = r.image.dimensions();
+                    let (uw, uh) = ref_used_size(w, h);
+                    let used = if (uw, uh) == (w, h) {
+                        format!("{w}×{h}")
+                    } else {
+                        format!("{w}×{h} → {uw}×{uh}")
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {used} · +{} Tokens je Schritt",
+                            r.name,
+                            (uw / 16) * (uh / 16)
+                        ))
+                        .small()
+                        .weak(),
+                    )
+                    .on_hover_text(help::REFERENCE_SIZE);
+                }
+                None => {
+                    ui.label(
+                        RichText::new("Bild wählen oder hierher ziehen – der Prompt sagt dann, was daraus werden soll.")
+                            .small()
+                            .weak(),
+                    );
+                }
+            }
+        });
+        self.reference_rect = Some(resp.response.rect);
     }
 
     fn load_caption_image(&mut self, ctx: &egui::Context, p: &Path) {
@@ -433,11 +631,16 @@ impl App {
         let Some(src) = &self.caption_src else {
             return;
         };
-        if self.cfg.models.caption_model.is_none() {
+        if !downloads::caption_ready(&self.cfg.models) {
             self.error = Some(
-                "Kein Bild-zu-Text-Modell gewählt (Einstellungen → Modelle → Bild zu Text)".into(),
+                "Für Bild → Prompt fehlt noch Qwen3-VL – im Fenster „Modelle herunterladen“ \
+                 laden (8,9 GB) oder unter Einstellungen → Modelle → Bild zu Text eintragen."
+                    .into(),
             );
-            self.show_settings = true;
+            if !self.dl_extra.contains(&downloads::Slot::Caption) {
+                self.dl_extra.push(downloads::Slot::Caption);
+            }
+            self.show_downloads = true;
             return;
         }
         self.error = None;
@@ -690,11 +893,15 @@ impl App {
                 .on_hover_text(help::MODEL);
             if pick != cur {
                 self.cfg.switch_model(pick);
-                if self.cfg.models.transformer(pick).is_none() {
+                if !downloads::missing(&self.cfg.models, &[pick]).is_empty() {
                     self.error = Some(format!(
-                        "Für {} ist noch kein Pfad eingetragen (Einstellungen → Modelle).",
+                        "{} ist noch nicht vorhanden – über „⬇ Modelle“ herunterladen.",
                         pick.label()
                     ));
+                    if !self.dl_pick.contains(&pick) {
+                        self.dl_pick.push(pick);
+                    }
+                    self.show_downloads = true;
                 }
             }
             ui.separator();
@@ -702,6 +909,20 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("⚙ Einstellungen").clicked() {
                     self.show_settings = !self.show_settings;
+                }
+                let dl_label = match &self.download {
+                    Some(d) => {
+                        let (a, b) = d.total();
+                        format!("⬇ {:.0} %", 100.0 * a as f64 / b.max(1) as f64)
+                    }
+                    None => "⬇ Modelle".to_string(),
+                };
+                if ui
+                    .button(dl_label)
+                    .on_hover_text("Fehlende Modelle von Hugging Face herunterladen")
+                    .clicked()
+                {
+                    self.show_downloads = !self.show_downloads;
                 }
                 if ui
                     .button("Modelle entladen")
@@ -779,6 +1000,7 @@ impl App {
 
         let tab = self.cfg.ui.tab;
         self.caption_rect = None;
+        self.reference_rect = None;
         let out = egui::ScrollArea::vertical()
             .id_salt(("side", tab as u8))
             .auto_shrink([false, false])
@@ -864,7 +1086,7 @@ impl App {
                 TextEncoders::count_tokens(&clean),
             );
         }
-        if self.cfg.last_params.model.is_zimage() {
+        if self.cfg.last_params.model.uses_qwen3() {
             ui.label(
                 RichText::new(
                     "Text-Encoder Qwen3-4B · bis 512 Tokens · Deutsch/Englisch/Chinesisch",
@@ -904,6 +1126,11 @@ impl App {
                 }),
         );
         ui.separator();
+
+        if self.cfg.last_params.model.is_flux2() {
+            self.ui_reference(ui);
+            ui.separator();
+        }
 
         self.ui_size(ui);
         ui.separator();
@@ -989,6 +1216,8 @@ impl App {
                     ModelKind::Flux1Dev => help::CFG,
                     ModelKind::ZImageTurbo => help::CFG_ZIMAGE_TURBO,
                     ModelKind::ZImageBase => help::CFG_ZIMAGE_BASE,
+                    ModelKind::Flux2Klein => help::CFG_FLUX2_KLEIN,
+                    ModelKind::Flux2KleinBase => help::CFG_FLUX2_BASE,
                 };
                 ui.label("CFG Scale").on_hover_text(cfg_help);
                 ui.add(
@@ -1032,7 +1261,7 @@ impl App {
             });
 
         // σ-Kurve
-        let mu = schedule::mu_for(p.shift, p.image_seq_len());
+        let mu = schedule::mu_for(p.shift, p.image_seq_len(), p.steps as usize);
         let sig = schedule::sigmas(p.scheduler, p.steps as usize, mu);
         sigma_plot(ui, &sig);
 
@@ -1044,13 +1273,19 @@ impl App {
                 ShiftMode::ForgeFixed => 0,
                 ShiftMode::Dynamic => 1,
                 ShiftMode::Manual(_) => 2,
+                ShiftMode::Flux2 => 3,
             };
-            ui.selectable_value(&mut mode, 0, "Forge (fest)");
+            if p.model.is_flux2() {
+                ui.selectable_value(&mut mode, 3, "FLUX.2 (auto)");
+            } else {
+                ui.selectable_value(&mut mode, 0, "Forge (fest)");
+            }
             ui.selectable_value(&mut mode, 1, "Dynamisch");
             ui.selectable_value(&mut mode, 2, "Manuell");
             p.shift = match (mode, p.shift) {
                 (0, _) => ShiftMode::ForgeFixed,
                 (1, _) => ShiftMode::Dynamic,
+                (3, _) => ShiftMode::Flux2,
                 (_, ShiftMode::Manual(v)) => ShiftMode::Manual(v),
                 _ => ShiftMode::Manual(1.15f64.exp()),
             };
@@ -1072,7 +1307,7 @@ impl App {
             egui::Slider::new(&mut p.eta, 0.0..=1.0).text("Eta"),
         )
         .on_hover_text(help::ETA);
-        if !p.model.is_zimage() {
+        if p.model == ModelKind::Flux1Dev {
             ui.horizontal(|ui| {
                 ui.label("T5-Tokens").on_hover_text(help::T5_TOKENS);
                 ui.selectable_value(&mut p.t5_max_tokens, 256, "256");
@@ -1763,6 +1998,362 @@ impl App {
         tex
     }
 
+    /// Nachrichten des Downloads verarbeiten; fertige Dateien sofort eintragen.
+    fn poll_download(&mut self) {
+        let Some(d) = self.download.as_mut() else {
+            return;
+        };
+        let mut finished = None;
+        let mut changed = false;
+        while let Ok(m) = d.rx.try_recv() {
+            match m {
+                DlMsg::Progress {
+                    idx,
+                    done,
+                    total,
+                    rate,
+                } => {
+                    d.progress[idx] = (done, total.max(done));
+                    d.rate = rate;
+                    d.current = idx;
+                }
+                DlMsg::FileDone { idx, path } => {
+                    d.done[idx] = true;
+                    let f = d.files[idx];
+                    if f.slot == downloads::Slot::Caption {
+                        // Bild → Prompt: der Ordner zählt, nicht die einzelne Datei.
+                        self.cfg.models.caption_model = path.parent().map(Path::to_path_buf);
+                    } else {
+                        *f.slot.get_mut(&mut self.cfg.models) = Some(path.clone());
+                    }
+                    self.log
+                        .push(format!("Heruntergeladen: {}", path.display()));
+                    changed = true;
+                }
+                DlMsg::Finished => finished = Some(None),
+                DlMsg::Cancelled => finished = Some(Some("Download abgebrochen".to_string())),
+                DlMsg::Failed(e) => finished = Some(Some(format!("Download fehlgeschlagen: {e}"))),
+            }
+        }
+        if changed {
+            self.save_config();
+            self.worker.send(Command::Reconfigure(
+                self.cfg.models.clone(),
+                self.cfg.performance.clone(),
+            ));
+        }
+        if let Some(err) = finished {
+            self.download = None;
+            match err {
+                Some(e) => {
+                    self.log.push(e.clone());
+                    self.error = Some(e);
+                }
+                None => {
+                    self.log.push("Alle Downloads fertig".into());
+                    self.error = None;
+                }
+            }
+        }
+    }
+
+    /// CUDA-Installation verfolgen; danach freischalten und die Engine neu starten.
+    fn poll_cuda_install(&mut self, ctx: &egui::Context) {
+        let Some(inst) = self.cuda_install.as_mut() else {
+            return;
+        };
+        let Some(res) = inst.poll() else {
+            return;
+        };
+        self.cuda_install = None;
+        match res {
+            Ok(()) => {
+                self.cuda = cuda_setup::activate(&fluxforge_core::config::app_home());
+                self.log.push(self.cuda.text());
+                if matches!(self.cuda, CudaState::Ready(_)) {
+                    // Die alte Engine lief auf dem Prozessor: neu starten.
+                    self.device = "startet…".into();
+                    self.worker = Worker::spawn(
+                        self.cfg.models.clone(),
+                        self.cfg.performance.clone(),
+                        ctx.clone(),
+                    );
+                    self.error = None;
+                } else {
+                    self.error = Some(format!("CUDA installiert, aber nicht nutzbar: {}", self.cuda.text()));
+                }
+            }
+            Err(e) => {
+                log::error!("{e}");
+                self.log.push(e.clone());
+                self.error = Some(e);
+            }
+        }
+    }
+
+    /// Abschnitt „Grafikkarte“ oben im Download-Fenster.
+    fn ui_cuda_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Grafikkarte (NVIDIA CUDA)");
+        if let Some(inst) = &self.cuda_install {
+            let (a, b) = inst.total();
+            ui.label(format!(
+                "CUDA wird installiert: {} von {} · {}/s",
+                downloads::human(a),
+                downloads::human(b),
+                downloads::human(inst.rate as u64)
+            ));
+            ui.add(egui::ProgressBar::new(a as f32 / b.max(1) as f32).show_percentage());
+            for (i, p) in fluxforge_core::cuda_runtime::PACKAGES.iter().enumerate() {
+                let (x, y) = inst.progress[i];
+                let state = if inst.done[i] {
+                    "✔".to_string()
+                } else if i == inst.current && x > 0 {
+                    format!("{:.0} %", 100.0 * x as f64 / y.max(1) as f64)
+                } else {
+                    "wartet".to_string()
+                };
+                ui.horizontal(|ui| {
+                    ui.label(p.label);
+                    ui.label(RichText::new(downloads::human(p.size)).weak());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(state)
+                    });
+                });
+            }
+            if ui.button("Abbrechen").clicked() {
+                inst.cancel();
+            }
+            return;
+        }
+        match &self.cuda {
+            CudaState::Ready(_) => {
+                ui.label(RichText::new("✔ CUDA bereit").color(Color32::from_rgb(90, 180, 90)));
+            }
+            CudaState::Missing => {
+                ui.label(
+                    "NVIDIA-Karte erkannt. Damit FluxForge auf ihr rechnet, fehlen noch die \
+                     CUDA-Bibliotheken von NVIDIA (einmalig, offizielle Pakete, mit Prüfsumme).",
+                );
+                let text = format!(
+                    "⬇ CUDA installieren ({})",
+                    downloads::human(fluxforge_core::cuda_runtime::total_bytes())
+                );
+                if ui.button(RichText::new(text).strong()).clicked() {
+                    log::info!("CUDA installieren geklickt");
+                    self.log.push("Installiere CUDA-Laufzeit…".into());
+                    self.cuda_install = Some(CudaInstall::start(
+                        fluxforge_core::config::app_home(),
+                        ctx.clone(),
+                    ));
+                }
+                ui.label(
+                    RichText::new(
+                        "Landet im Ordner „cuda“ neben fluxforge.exe. Lizenz: NVIDIA CUDA \
+                         Toolkit EULA (weitergabe erlaubt).",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
+            other => {
+                ui.label(RichText::new(other.text()).color(Color32::from_rgb(220, 160, 60)));
+            }
+        }
+        ui.separator();
+    }
+
+    fn ui_downloads(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_downloads;
+        let models_dir = self.cfg.models_dir();
+        egui::Window::new("Modelle herunterladen")
+            .open(&mut open)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                self.ui_cuda_section(ui, ctx);
+                if let Some(d) = &self.download {
+                    let (a, b) = d.total();
+                    ui.label(format!(
+                        "{} von {} · {}/s",
+                        downloads::human(a),
+                        downloads::human(b),
+                        downloads::human(d.rate as u64)
+                    ));
+                    ui.add(egui::ProgressBar::new(a as f32 / b.max(1) as f32).show_percentage());
+                    if d.rate > 0.0 && b > a {
+                        let secs = (b - a) as f64 / d.rate;
+                        ui.label(
+                            RichText::new(format!("noch etwa {} min", (secs / 60.0).ceil()))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                    ui.separator();
+                    for (i, f) in d.files.iter().enumerate() {
+                        let (x, y) = d.progress[i];
+                        let state = if d.done[i] {
+                            "✔".to_string()
+                        } else if i == d.current && x > 0 {
+                            format!("{:.0} %", 100.0 * x as f64 / y.max(1) as f64)
+                        } else {
+                            "wartet".to_string()
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(f.label);
+                            ui.label(RichText::new(downloads::human(f.size.max(y))).weak());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| ui.label(state),
+                            );
+                        });
+                    }
+                    ui.separator();
+                    if ui.button("Abbrechen").on_hover_text("Bereits geladene Teile bleiben erhalten; später geht es dort weiter.").clicked() {
+                        d.cancel();
+                    }
+                    return;
+                }
+
+                ui.label("Welche Modelle sollen auf diesem PC laufen? Gemeinsame Dateien (Qwen3-4B, VAE) werden nur einmal geladen.");
+                ui.add_space(4.0);
+                egui::Grid::new("dl_models").num_columns(3).striped(true).show(ui, |ui| {
+                    for k in ModelKind::ALL {
+                        let miss = downloads::missing(&self.cfg.models, &[k]);
+                        let mut on = self.dl_pick.contains(&k);
+                        let ready = miss.is_empty();
+                        ui.add_enabled_ui(!ready, |ui| {
+                            if ui.checkbox(&mut on, k.label()).changed() {
+                                if on {
+                                    self.dl_pick.push(k);
+                                } else {
+                                    self.dl_pick.retain(|&x| x != k);
+                                }
+                            }
+                        });
+                        if ready {
+                            ui.label(RichText::new("✔ vorhanden").color(Color32::from_rgb(90, 180, 90)));
+                        } else {
+                            let bytes = downloads::pending_bytes(&miss, &models_dir);
+                            ui.label(downloads::human(bytes));
+                        }
+                        ui.label(RichText::new(downloads::license(k)).small().weak());
+                        ui.end_row();
+                    }
+                    // Bild → Prompt (Qwen3-VL), unabhängig vom Bildmodell.
+                    let ready = downloads::caption_ready(&self.cfg.models);
+                    let mut on = self.dl_extra.contains(&downloads::Slot::Caption);
+                    ui.add_enabled_ui(!ready, |ui| {
+                        if ui
+                            .checkbox(&mut on, "Bild → Prompt (Qwen3-VL 4B)")
+                            .on_hover_text("Beschreibt ein Bild als Prompt (Tab „Bild → Prompt“)")
+                            .changed()
+                        {
+                            if on {
+                                self.dl_extra.push(downloads::Slot::Caption);
+                            } else {
+                                self.dl_extra.retain(|&x| x != downloads::Slot::Caption);
+                            }
+                        }
+                    });
+                    if ready {
+                        ui.label(RichText::new("✔ vorhanden").color(Color32::from_rgb(90, 180, 90)));
+                    } else {
+                        let miss: Vec<_> = downloads::CAPTION_FILES
+                            .iter()
+                            .copied()
+                            .filter(|f| !downloads::file_ok(&self.cfg.models, f))
+                            .collect();
+                        ui.label(downloads::human(downloads::pending_bytes(&miss, &models_dir)));
+                    }
+                    ui.label(RichText::new("Apache-2.0 (Qwen)").small().weak());
+                    ui.end_row();
+                });
+                egui::CollapsingHeader::new("Einzelne Dateien (z. B. T5, CLIP-L, VAE)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Für ein eigenes Modell, dem nur Text-Encoder oder VAE fehlen.")
+                                .small()
+                                .weak(),
+                        );
+                        egui::Grid::new("dl_files").num_columns(2).striped(true).show(ui, |ui| {
+                            for f in downloads::ALL.into_iter().filter(|f| f.slot != downloads::Slot::Caption) {
+                                let have = downloads::file_present(&self.cfg.models, f.slot);
+                                let mut on = have || self.dl_extra.contains(&f.slot);
+                                ui.add_enabled_ui(!have, |ui| {
+                                    if ui.checkbox(&mut on, f.label).changed() {
+                                        if on {
+                                            self.dl_extra.push(f.slot);
+                                        } else {
+                                            self.dl_extra.retain(|&x| x != f.slot);
+                                        }
+                                    }
+                                });
+                                if have {
+                                    ui.label(RichText::new("✔ vorhanden").color(Color32::from_rgb(90, 180, 90)));
+                                } else if f.size == 0 {
+                                    ui.label("< 20 MB");
+                                } else {
+                                    ui.label(downloads::human(downloads::pending_bytes(&[f], &models_dir)));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                let files = downloads::missing_with(&self.cfg.models, &self.dl_pick, &self.dl_extra);
+                let bytes = downloads::pending_bytes(&files, &models_dir);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Zielordner:");
+                    // Den ungeprüften Eintrag bearbeiten, nicht den aufgelösten
+                    // Pfad, sonst springt halb Getipptes sofort um.
+                    let mut s = self
+                        .cfg
+                        .download_dir
+                        .as_ref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_default();
+                    let edit = egui::TextEdit::singleline(&mut s)
+                        .hint_text(models_dir.display().to_string());
+                    if ui.add(edit).changed() {
+                        self.cfg.download_dir = (!s.trim().is_empty()).then(|| PathBuf::from(s.trim()));
+                    }
+                    if ui.button("…").clicked() {
+                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                            self.cfg.download_dir = Some(d);
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new("Am besten auf einer SSD; die Modelle laden später direkt von dort.")
+                        .small()
+                        .weak(),
+                );
+                if !files.is_empty() {
+                    ui.collapsing(format!("{} Dateien", files.len()), |ui| {
+                        for f in &files {
+                            ui.label(format!("{} · {} · {}", f.label, downloads::human(f.size), f.repo));
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                let text = if files.is_empty() {
+                    "Nichts zu laden".to_string()
+                } else {
+                    format!("⬇ {} herunterladen", downloads::human(bytes))
+                };
+                if ui.add_enabled(!files.is_empty(), egui::Button::new(RichText::new(text).strong())).clicked() {
+                    self.save_config();
+                    self.log.push(format!(
+                        "Lade {} Datei(en) nach {}",
+                        files.len(),
+                        models_dir.display()
+                    ));
+                    self.download = Some(Download::start(files, models_dir.clone(), ctx.clone()));
+                }
+            });
+        self.show_downloads = open;
+    }
+
     fn ui_settings(&mut self, ctx: &egui::Context) {
         let mut open = self.show_settings;
         let mut apply_engine = false;
@@ -1772,9 +2363,13 @@ impl App {
                 ui.heading("Modelle");
                 ui.horizontal(|ui| {
                     ui.label("Forge-Ordner:");
-                    ui.text_edit_singleline(&mut self.forge_root);
-                    if ui.button("Pfade übernehmen").on_hover_text("Sucht FLUX, T5, CLIP-L, VAE, Z-Image, Qwen3-4B und LoRA-Ordner in der Forge-Installation").clicked() {
-                        let report = self.cfg.import_forge(Path::new(&self.forge_root));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.forge_root)
+                            .hint_text(r"nur nötig, wenn Forge schon installiert ist"),
+                    );
+                    let has_root = !self.forge_root.trim().is_empty();
+                    if ui.add_enabled(has_root, egui::Button::new("Pfade übernehmen")).on_hover_text("Sucht FLUX, T5, CLIP-L, VAE, Z-Image, Qwen3-4B und LoRA-Ordner in der Forge-Installation").clicked() {
+                        let report = self.cfg.import_forge(Path::new(self.forge_root.trim()));
                         self.log.extend(report);
                         apply_engine = true;
                         rescan = true;
@@ -1785,6 +2380,11 @@ impl App {
                 apply_engine |= path_row(ui, "T5-XXL", &mut m.t5, &["safetensors"]);
                 apply_engine |= path_row(ui, "CLIP-L", &mut m.clip_l, &["safetensors"]);
                 apply_engine |= path_row(ui, "VAE (ae)", &mut m.vae, &["safetensors", "sft"]);
+                ui.label(RichText::new("FLUX.2 Klein (eigene VAE, Text-Encoder Qwen3-4B wie Z-Image)").strong())
+                    .on_hover_text(help::FLUX2_PATHS);
+                apply_engine |= path_row(ui, "Klein 4B", &mut m.flux2_klein, &["safetensors", "gguf", "sft"]);
+                apply_engine |= path_row(ui, "Klein Base", &mut m.flux2_klein_base, &["safetensors", "gguf", "sft"]);
+                apply_engine |= path_row(ui, "VAE (FLUX.2)", &mut m.flux2_vae, &["safetensors", "sft"]);
                 ui.label(RichText::new("Z-Image (nutzt dieselbe VAE wie FLUX)").strong())
                     .on_hover_text(help::ZIMAGE_PATHS);
                 apply_engine |= path_row(ui, "Turbo", &mut m.zimage_turbo, &["safetensors", "gguf", "sft"]);
@@ -1989,6 +2589,11 @@ impl eframe::App for App {
         if self.show_settings {
             self.ui_settings(&ctx);
         }
+        self.poll_download();
+        self.poll_cuda_install(&ctx);
+        if self.show_downloads {
+            self.ui_downloads(&ctx);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2173,6 +2778,35 @@ fn open_path(p: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(p).spawn();
 }
 
+/// Vorschau-Textur (höchstens 384 px breit); das Modell bekommt das volle Bild.
+fn thumb_texture(ctx: &egui::Context, id: &str, image: &RgbImage) -> TextureHandle {
+    let tw = image.width().min(384);
+    let th = ((image.height() as u64 * tw as u64) / image.width().max(1) as u64).max(1) as u32;
+    let thumb = image::imageops::thumbnail(image, tw, th);
+    let ci = ColorImage::from_rgb(
+        [thumb.width() as usize, thumb.height() as usize],
+        thumb.as_raw(),
+    );
+    ctx.load_texture(id, ci, TextureOptions::LINEAR)
+}
+
+/// Größe, mit der FLUX.2 das Referenzbild sieht (wie `flux2::prepare_ref_image`: höchstens
+/// 1 MP, auf Vielfache von 16 beschnitten).
+fn ref_used_size(w: u32, h: u32) -> (u32, u32) {
+    let max = fluxforge_engine::flux2::REF_MAX_PIXELS;
+    let px = w as u64 * h as u64;
+    let (w, h) = if px > max {
+        let s = (max as f64 / px as f64).sqrt();
+        (
+            ((w as f64 * s) as u32).max(16),
+            ((h as f64 * s) as u32).max(16),
+        )
+    } else {
+        (w, h)
+    };
+    (w / 16 * 16, h / 16 * 16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2194,5 +2828,25 @@ mod tests {
             "cat <lora:a:0.7> dog <lora:b:0.5>"
         );
         assert_eq!(remove_lora(p, "b"), "cat <lora:a:1> dog");
+    }
+
+    #[test]
+    fn ref_size_matches_engine() {
+        for (w, h) in [
+            (100, 70),
+            (4000, 3000),
+            (1024, 1024),
+            (1920, 1080),
+            (333, 2000),
+        ] {
+            let img = RgbImage::new(w, h);
+            let got = fluxforge_engine::flux2::prepare_ref_image(
+                &img,
+                fluxforge_engine::flux2::REF_MAX_PIXELS,
+            )
+            .unwrap()
+            .dimensions();
+            assert_eq!(ref_used_size(w, h), got, "{w}×{h}");
+        }
     }
 }

@@ -87,6 +87,29 @@ kurz auf die Karte kopiert (etwa 0,1 s je GB und Schritt).\n\
 1024 MB (Standard) reicht für Windows-Desktop und Browser · mehr bei Videos/Spielen nebenbei ·\n\
 weniger = etwas schneller, aber riskanter. Eine Änderung lädt FLUX beim nächsten Bild neu.";
 
+pub const REFERENCE: &str = "Nur FLUX.2 Klein: ein Bild, an dem sich das neue Bild orientiert.\n\
+Der Prompt sagt, was damit passieren soll – z. B. „mach daraus ein Aquarell“,\n\
+„dieselbe Person am Strand“, „ersetze den Hintergrund durch einen Wald“.\n\
+Anders als Img2Img wird das Bild nicht verrauscht: FLUX.2 „sieht“ die Referenz in jedem\n\
+Schritt als zusätzliche Bild-Tokens (wie bei Black Forest Labs). Ausgabegröße und\n\
+Seitenverhältnis bleiben die eingestellten.\n\
+Kosten: das Referenzbild wird einmal mit der VAE kodiert (bleibt gemerkt, solange es\n\
+dasselbe ist); jeder Schritt rechnet mit mehr Tokens, bei 1 MP Referenz und 1 MP\n\
+Ausgabe etwa doppelt so lange.";
+
+pub const REFERENCE_PICK: &str = "Referenzbild wählen (PNG, JPG, WebP).\n\
+Du kannst ein Bild auch direkt auf diesen Abschnitt ziehen.";
+
+pub const REFERENCE_ASPECT: &str =
+    "Breite/Höhe auf das Seitenverhältnis des Referenzbilds setzen\n\
+(Pixelzahl bleibt, außer die Seiten stoßen an 256/2048 px). Sinnvoll, wenn das Bild\n\
+„dasselbe, nur anders“ werden soll.";
+
+pub const REFERENCE_SIZE: &str =
+    "Größe, mit der FLUX.2 die Referenz sieht: höchstens 1 Megapixel\n\
+(größere Bilder werden verkleinert) und mittig auf Vielfache von 16 beschnitten.\n\
+Jeder 16×16-Block ist ein Token, der in jedem Schritt mitgerechnet wird.";
+
 pub const CAPTION_IMAGE: &str = "Bild für die Beschreibung wählen (PNG, JPG, WebP).\n\
 Du kannst ein Bild auch direkt auf diesen Abschnitt ziehen.";
 
@@ -139,6 +162,8 @@ pub const LORA_THUMB: &str = "Größe der Vorschaubilder im LoRA-Raster (wird ge
 
 pub const MODEL: &str = "Bildmodell wählen.\n\
 FLUX.1-dev: T5 + CLIP, Distilled CFG, ~20–30 Schritte.\n\
+FLUX.2 Klein 4B: neue FLUX-Generation (Apache-2.0), 4 Schritte ohne CFG, sehr schnell.\n\
+FLUX.2 Klein Base 4B: unbeschleunigt, ~50 Schritte mit echter CFG und Negativ-Prompt.\n\
 Z-Image Turbo: sehr schnell, 8 Schritte ohne CFG, gut bei Fotos und Text im Bild.\n\
 Z-Image Base: das unbeschleunigte Grundmodell, 28–50 Schritte mit echter CFG und\n\
 Negativ-Prompt; vielseitiger und besser für LoRAs, aber deutlich langsamer.\n\
@@ -161,3 +186,16 @@ Text-Encoder: qwen_3_4b.safetensors (ComfyUI) oder der diffusers-Ordner text_enc
 pub const QWEN3_TOKENIZER: &str =
     "Tokenizer leer lassen: FluxForge sucht tokenizer.json neben dem Text-Encoder, \
 im diffusers-Ordner „tokenizer“ und im Bild-zu-Text-Modell (Qwen3-VL hat denselben Wortschatz).";
+
+pub const CFG_FLUX2_KLEIN: &str =
+    "FLUX.2 Klein ist auf 4 Schritte ohne CFG destilliert (BFL: guidance 1, fest).\n\
+Höhere Werte kosten doppelt Zeit und machen das Bild meist schlechter.";
+
+pub const CFG_FLUX2_BASE: &str =
+    "Echte CFG mit Negativ-Prompt – BFL empfiehlt 4 bei 50 Schritten.\n\
+Jeder Schritt rechnet doppelt; „CFG bis“ spart Zeit am Ende.";
+
+pub const FLUX2_PATHS: &str =
+    "FLUX.2 Klein 4B als Einzeldatei (z. B. flux-2-klein-4b.safetensors von\n\
+Comfy-Org) oder GGUF. Wird beim ersten Start einmalig nach Q8 quantisiert (~4 GB).\n\
+Text-Encoder: derselbe Qwen3-4B wie bei Z-Image. VAE: flux2-vae.safetensors (eigene VAE).";
