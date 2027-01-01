@@ -20,6 +20,8 @@ pub struct ExtraInfo {
     pub model_hash: Option<String>,
     /// (LoRA-Name, Kurzhash)
     pub lora_hashes: Vec<(String, String)>,
+    /// Dateiname des Referenzbilds (FLUX.2), nur zur Information.
+    pub reference: Option<String>,
 }
 
 /// Infotext für EIN Bild erzeugen (`seed` = tatsächlicher Seed dieses Bildes).
@@ -61,6 +63,10 @@ pub fn create(p: &GenerationParams, seed: u64, extra: &ExtraInfo) -> String {
     }
     if p.sampler.is_stochastic() && (p.eta - 1.0).abs() > 1e-4 {
         fields.push(("Eta".into(), trim_float(p.eta)));
+    }
+    if let Some(r) = &extra.reference {
+        // Eigenes Feld; das Bild selbst steckt nicht im Infotext.
+        fields.push(("Reference image".into(), r.replace([',', ':', '"'], "")));
     }
     if !extra.lora_hashes.is_empty() {
         let v = extra
@@ -253,9 +259,11 @@ mod tests {
             model_name: Some("flux1-dev".into()),
             model_hash: Some("abc123".into()),
             lora_hashes: vec![("fluffy".into(), "deadbeef".into())],
+            reference: Some("katze, rot.png".into()),
         };
         let t = create(&p, 42, &extra);
         assert!(t.contains("Lora hashes: \"fluffy: deadbeef\""));
+        assert!(t.contains("Reference image: katze rot.png"), "{t}");
         let q = parse(&t, &GenerationParams::default());
         assert_eq!(q.prompt, p.prompt);
         assert_eq!(q.negative_prompt, "blurry");

@@ -88,6 +88,27 @@ pub fn rescale(width: u32, height: u32, megapixels: f32, min: u32, max: u32) -> 
     (clamp(snap16(h * ar)), clamp(snap16(h)))
 }
 
+/// Seitenverhältnis `ratio_w`:`ratio_h` mit etwa `pixels` Pixeln, beide Seiten innerhalb
+/// `min..=max` (Vielfache von 16). Anders als [`rescale`] werden beide Seiten gemeinsam
+/// skaliert: Passt die Pixelzahl nicht in die Grenzen, ändert sich lieber die Pixelzahl als
+/// das Verhältnis. Nur wenn das Verhältnis selbst über `max/min` liegt, geht es nicht ganz.
+pub fn fit_ratio(ratio_w: u32, ratio_h: u32, pixels: f64, min: u32, max: u32) -> (u32, u32) {
+    let ar = ratio_w.max(1) as f64 / ratio_h.max(1) as f64;
+    let mut h = (pixels.max(1.0) / ar).sqrt();
+    let mut w = h * ar;
+    let (lo, hi) = (min as f64, max as f64);
+    let long = w.max(h);
+    if long > hi {
+        (w, h) = (w * hi / long, h * hi / long);
+    }
+    let short = w.min(h);
+    if short < lo {
+        (w, h) = (w * lo / short, h * lo / short);
+    }
+    let snap = |v: f64| ((v / 16.0).round() as u32 * 16).clamp(min, max);
+    (snap(w), snap(h))
+}
+
 /// Nächste Megapixel-Stufe aus [`MEGAPIXEL_PRESETS`] zu einer Größe.
 pub fn nearest_megapixels(width: u32, height: u32) -> f32 {
     let mp = width as f32 * height as f32 / 1_048_576.0;
@@ -154,5 +175,22 @@ mod tests {
         assert!(
             describe(896, 1152).starts_with("≈ 4:5") || describe(896, 1152).starts_with("≈ 3:4")
         );
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    #[test]
+    fn fit_ratio_keeps_ratio_and_limits() {
+        // Pixelzahl bleibt, Verhältnis wird übernommen.
+        assert_eq!(fit_ratio(1, 1, 1536.0 * 1536.0, 256, 2048), (1536, 1536));
+        let (w, h) = fit_ratio(1200, 800, 1024.0 * 1024.0, 256, 2048);
+        assert!((w as f64 / h as f64 - 1.5).abs() < 0.02, "{w}×{h}");
+        // 8:1 bei 1 MP: lange Seite an der Grenze, Verhältnis bleibt (statt 2048×368).
+        assert_eq!(fit_ratio(512, 64, 1024.0 * 1024.0, 256, 2048), (2048, 256));
+        // Sehr kleine Pixelzahl: kurze Seite wird auf das Minimum gehoben.
+        assert_eq!(fit_ratio(2, 1, 100.0 * 100.0, 256, 2048), (512, 256));
     }
 }
