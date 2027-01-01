@@ -15,6 +15,9 @@ aber konzentriert auf das Wesentliche: eine EXE, kein Python, kein Browser.
 * Pfade aus einer bestehenden Forge-Installation mit einem Klick übernehmen
 * **Bild → Prompt**: Qwen3-VL beschreibt ein Bild als FLUX-Prompt (ausführlich,
   kurz, Schlagworte oder eigene Anweisung) – nativ, ohne Zusatzprogramm
+* **Prompt übersetzen**: „🌐 Auf Englisch übersetzen“ unter dem Prompt – auf Deutsch
+  schreiben, Qwen übersetzt (Qwen3-4B von FLUX.2 Klein/Z-Image oder Qwen3-VL, kein
+  zusätzlicher Download); LoRA-Tags und Text in Anführungszeichen bleiben erhalten
 * **Z-Image Turbo und Base** (Tongyi-MAI) als zweites Modell: oben in der
   Leiste umschalten; Sampling-Werte merkt sich FluxForge je Modell, LoRAs des
   jeweils anderen Modells werden ausgegraut
@@ -122,6 +125,21 @@ Ohne Oberfläche testen:
 ```powershell
 cargo run --release --features cuda -p fluxforge-engine --example caption -- fluxforge.toml bild.png flux
 ```
+
+### Prompt übersetzen
+
+Übersetzt Prompt und Negativ-Prompt ins Englische (vor allem für FLUX.1, dessen T5 und
+CLIP fast nur Englisch kennen). Es rechnet ein Qwen-Modell, das schon da ist:
+Qwen3-4B (Text-Encoder von FLUX.2 Klein und Z-Image, dieselben Gewichte im
+Arbeitsspeicher, zum Übersetzen kurz auf der GPU) oder sonst Qwen3-VL. Gierige Auswahl:
+derselbe Text ergibt immer dieselbe Übersetzung.
+
+```powershell
+cargo run --release --features cuda -p fluxforge-engine --example translate -- fluxforge.toml "Eine rote Katze im Abendlicht"
+```
+
+Mit `vl` nach der Konfiguration übersetzt Qwen3-VL statt Qwen3-4B; ohne Text kommen
+Beispielsätze.
 
 Einstellungen, Cache (`cache`) und relative Ausgabeordner (`outputs`) liegen
 neben der EXE – oder, wenn sie aus `target\release` eines Quellcode-Ordners

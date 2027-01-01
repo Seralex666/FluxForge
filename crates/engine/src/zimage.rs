@@ -661,6 +661,10 @@ pub struct TextEncoder {
     tokenizer: tokenizers::Tokenizer,
     device: Device,
     dtype: DType,
+    /// Schichten für die Z-Image-Features (hidden_states[-2]).
+    feature_layers: usize,
+    /// Schichten des vollständigen Modells.
+    all_layers: usize,
 }
 
 impl TextEncoder {
@@ -734,8 +738,19 @@ impl TextEncoder {
             dtype,
             quant: Some(candle_core::quantized::GgmlDType::Q8_0),
         };
-        // hidden_states[-2]: alle Schichten bis auf die letzte.
-        let layers = cfg.num_hidden_layers.saturating_sub(1).max(1);
+        // Z-Image nutzt hidden_states[-2] (alle Schichten bis auf die letzte). Die letzte
+        // wird trotzdem geladen, wenn die Datei sie hat: Damit kann dasselbe Modell auch
+        // Text erzeugen (Prompt übersetzen), ohne ein zweites Mal im Arbeitsspeicher zu liegen.
+        let feature_layers = cfg.num_hidden_layers.saturating_sub(1).max(1);
+        let last = format!(
+            "{prefix}layers.{}.mlp.down_proj.weight",
+            cfg.num_hidden_layers.saturating_sub(1)
+        );
+        let layers = if names.contains(&last) {
+            cfg.num_hidden_layers
+        } else {
+            feature_layers
+        };
         let mut text = crate::caption::model::Text::load_encoder(&st, &cfg, prefix, layers, opts)
             .context("Qwen3-Text-Encoder laden")?;
         text.norms_to(device)?;
@@ -746,7 +761,29 @@ impl TextEncoder {
             tokenizer,
             device: device.clone(),
             dtype,
+            feature_layers,
+            all_layers: cfg.num_hidden_layers,
         })
+    }
+
+    /// Alle Schichten geladen (Voraussetzung, um Text zu erzeugen)?
+    pub fn can_generate(&self) -> bool {
+        self.text.num_layers() >= self.all_layers
+    }
+
+    /// Sprachmodell und Tokenizer, z. B. zum Übersetzen. Nach dem Erzeugen müssen die
+    /// Matrizen wieder im Arbeitsspeicher und die Norm-Gewichte auf dem Rechengerät
+    /// liegen ([`TextEncoder::restore`]).
+    pub fn parts(&mut self) -> (&mut crate::caption::model::Text, &tokenizers::Tokenizer) {
+        (&mut self.text, &self.tokenizer)
+    }
+
+    /// Zurück in den Ausgangszustand zum Kodieren: Matrizen im Arbeitsspeicher,
+    /// Norm-Gewichte auf dem Rechengerät.
+    pub fn restore(&mut self) -> anyhow::Result<()> {
+        self.text.move_to(&Device::Cpu)?;
+        self.text.norms_to(&self.device)?;
+        Ok(())
     }
 
     pub fn tokens(&self, prompt: &str) -> anyhow::Result<Vec<u32>> {
@@ -764,7 +801,7 @@ impl TextEncoder {
     pub fn encode(&self, prompt: &str) -> anyhow::Result<Tensor> {
         let ids = self.tokens(prompt)?;
         let x = self.text.embed(&ids, &self.device)?.to_dtype(self.dtype)?;
-        self.text.hidden(x)
+        self.text.hidden_upto(x, self.feature_layers)
     }
 
     /// Text-Features für FLUX.2 Klein: Chatvorlage mit leerem Denkblock, auf

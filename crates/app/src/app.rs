@@ -56,6 +56,30 @@ struct RunningJob {
     started: Instant,
 }
 
+/// Welches Textfeld eine Übersetzung füllt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptField {
+    Prompt,
+    Negative,
+}
+
+/// Prompt-Übersetzung (laufend oder zuletzt).
+#[derive(Default)]
+struct Translation {
+    /// Läuft gerade (seit wann)?
+    busy: Option<Instant>,
+    /// Felder in Auftragsreihenfolge, mit dem abgeschickten Text.
+    fields: Vec<(PromptField, String)>,
+    /// Fertige Übersetzungen je Feld. Eingetragen wird erst am Ende und nur, wenn alle
+    /// fertig sind (Abbruch oder Fehler ändern nichts).
+    results: Vec<Option<String>>,
+    /// Zwischenstand der laufenden Übersetzung.
+    live: String,
+    /// (Prompt, Negativ) vor und nach der Übersetzung. „Original“ gibt es nur, solange
+    /// die Felder noch genau die Übersetzung enthalten.
+    undo: Option<((String, String), (String, String))>,
+}
+
 #[derive(Default)]
 struct Progress {
     image: usize,
@@ -90,6 +114,8 @@ pub struct App {
     caption_busy: Option<Instant>,
     /// Bereich des Bild-→-Prompt-Abschnitts (für Drag & Drop).
     caption_rect: Option<egui::Rect>,
+    /// Prompt übersetzen (Qwen).
+    translation: Translation,
     /// Referenzbild für FLUX.2 (wird mit jedem Auftrag geschickt, solange gesetzt).
     reference: Option<RefSource>,
     /// Bereich des Referenzbild-Abschnitts (für Drag & Drop).
@@ -186,6 +212,7 @@ impl App {
             caption_text: String::new(),
             caption_busy: None,
             caption_rect: None,
+            translation: Translation::default(),
             reference: None,
             reference_rect: None,
             cfg,
@@ -318,11 +345,12 @@ impl App {
                     self.job = None;
                     self.live = None;
                     self.caption_busy = None;
+                    self.finish_translation();
                 }
                 Message::Engine(ev) => self.on_event(ctx, ev),
             }
         }
-        if self.job.is_some() || self.caption_busy.is_some() {
+        if self.job.is_some() || self.caption_busy.is_some() || self.translation.busy.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
@@ -331,6 +359,16 @@ impl App {
         match ev {
             Event::Status(s) => self.log.push(s),
             Event::Caption { text, done: _ } => self.caption_text = text,
+            Event::Translation { index, text, done } => {
+                if done {
+                    if let Some(r) = self.translation.results.get_mut(index) {
+                        *r = Some(text);
+                    }
+                    self.translation.live.clear();
+                } else {
+                    self.translation.live = text;
+                }
+            }
             Event::Step {
                 first_image,
                 step,
@@ -762,7 +800,10 @@ impl App {
                 .on_hover_text(help::CAPTION_EXTRA);
 
                 let busy = self.caption_busy;
-                let can = self.caption_src.is_some() && self.job.is_none() && busy.is_none();
+                let can = self.caption_src.is_some()
+                    && self.job.is_none()
+                    && busy.is_none()
+                    && self.translation.busy.is_none();
                 ui.horizontal(|ui| {
                     if let Some(t) = busy {
                         ui.spinner();
@@ -1055,12 +1096,12 @@ impl App {
         } else {
             let btn = egui::Button::new(RichText::new("Generieren").size(18.0).strong())
                 .fill(Color32::from_rgb(196, 98, 32));
-            let free = self.caption_busy.is_none();
+            let free = self.caption_busy.is_none() && self.translation.busy.is_none();
             let clicked = ui
                 .add_enabled_ui(free, |ui| ui.add_sized([ui.available_width(), 42.0], btn))
                 .inner
                 .on_hover_text("Strg+Enter")
-                .on_disabled_hover_text("Bildbeschreibung läuft noch")
+                .on_disabled_hover_text("Bildbeschreibung oder Übersetzung läuft noch")
                 .clicked();
             if free
                 && (clicked || ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl))
@@ -1068,6 +1109,137 @@ impl App {
                 self.start();
             }
         }
+    }
+
+    /// Zeile „Auf Englisch übersetzen“ unter dem Prompt.
+    fn ui_translate(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(since) = self.translation.busy {
+                ui.spinner();
+                let live = self.translation.live.trim();
+                let msg = if live.is_empty() {
+                    format!("Übersetze… {:.0} s", since.elapsed().as_secs_f64())
+                } else {
+                    format!("Übersetze: {}", shorten(live, 80))
+                };
+                ui.label(RichText::new(msg).small().weak());
+                if ui
+                    .small_button("⏹")
+                    .on_hover_text("Übersetzung abbrechen (Texte bleiben wie sie sind)")
+                    .clicked()
+                {
+                    self.worker.control.interrupt.store(true, Ordering::Relaxed);
+                }
+                return;
+            }
+            let p = &self.cfg.last_params;
+            let has_text = !fluxforge_core::translate::split_loras(&p.prompt)
+                .0
+                .is_empty()
+                || (p.uses_true_cfg() && !p.negative_prompt.trim().is_empty());
+            let idle = self.job.is_none() && self.caption_busy.is_none();
+            if ui
+                .add_enabled(
+                    has_text && idle,
+                    egui::Button::new("🌐 Auf Englisch übersetzen").small(),
+                )
+                .on_hover_text(help::TRANSLATE)
+                .on_disabled_hover_text(if has_text {
+                    "Während ein Bild entsteht, nicht möglich"
+                } else {
+                    "Erst einen Prompt schreiben"
+                })
+                .clicked()
+            {
+                self.start_translation();
+            }
+            let show_undo = self.translation.undo.as_ref().is_some_and(|(_, after)| {
+                after.0 == self.cfg.last_params.prompt
+                    && after.1 == self.cfg.last_params.negative_prompt
+            });
+            if show_undo
+                && ui
+                    .small_button("↶ Original")
+                    .on_hover_text(help::TRANSLATE_UNDO)
+                    .clicked()
+            {
+                if let Some(((prompt, negative), _)) = self.translation.undo.take() {
+                    self.cfg.last_params.prompt = prompt;
+                    self.cfg.last_params.negative_prompt = negative;
+                }
+            }
+        });
+    }
+
+    fn start_translation(&mut self) {
+        if !downloads::translator_ready(&self.cfg.models) {
+            self.error = Some(
+                "Zum Übersetzen braucht FluxForge Qwen3-4B (Text-Encoder von FLUX.2 Klein oder \
+                 Z-Image, 8 GB) oder Qwen3-VL (Bild → Prompt, 8,9 GB). Hol eines davon im \
+                 Fenster „Modelle herunterladen“."
+                    .into(),
+            );
+            self.show_downloads = true;
+            return;
+        }
+        let p = &self.cfg.last_params;
+        let mut fields = Vec::new();
+        let mut texts = Vec::new();
+        if !p.prompt.trim().is_empty() {
+            fields.push((PromptField::Prompt, p.prompt.clone()));
+            texts.push(p.prompt.clone());
+        }
+        if p.uses_true_cfg() && !p.negative_prompt.trim().is_empty() {
+            fields.push((PromptField::Negative, p.negative_prompt.clone()));
+            texts.push(p.negative_prompt.clone());
+        }
+        if texts.is_empty() {
+            return;
+        }
+        self.translation = Translation {
+            busy: Some(Instant::now()),
+            results: vec![None; fields.len()],
+            fields,
+            live: String::new(),
+            undo: None,
+        };
+        self.worker.send(Command::Translate(texts));
+    }
+
+    /// Nach dem Ende: Übersetzungen eintragen, wenn alle fertig sind, und zwar nur in
+    /// Felder, die seit dem Abschicken unverändert sind (sonst gewinnt die neue Eingabe).
+    /// „Original“ stellt genau den Stand davor wieder her.
+    fn finish_translation(&mut self) {
+        if self.translation.busy.take().is_none() {
+            return;
+        }
+        self.translation.live.clear();
+        let fields = std::mem::take(&mut self.translation.fields);
+        let results = std::mem::take(&mut self.translation.results);
+        if results.iter().any(Option::is_none) {
+            return; // Abbruch oder Fehler
+        }
+        let before = (
+            self.cfg.last_params.prompt.clone(),
+            self.cfg.last_params.negative_prompt.clone(),
+        );
+        for ((field, sent), r) in fields.into_iter().zip(results.into_iter().flatten()) {
+            let target = match field {
+                PromptField::Prompt => &mut self.cfg.last_params.prompt,
+                PromptField::Negative => &mut self.cfg.last_params.negative_prompt,
+            };
+            if *target == sent {
+                *target = r;
+            }
+        }
+        let after = (
+            self.cfg.last_params.prompt.clone(),
+            self.cfg.last_params.negative_prompt.clone(),
+        );
+        if before != after {
+            self.translation.undo = Some((before, after));
+        }
+        self.save_config();
     }
 
     /// Tab „Prompt“: Prompt, aktive LoRAs, Negativ-Prompt, Größe, Schritte, Seed, Batch.
@@ -1107,6 +1279,8 @@ impl App {
                     .color(col),
             );
         }
+
+        self.ui_translate(ui);
 
         ui.add_space(4.0);
         self.ui_active_loras(ui, true);
@@ -2080,7 +2254,10 @@ impl App {
                     );
                     self.error = None;
                 } else {
-                    self.error = Some(format!("CUDA installiert, aber nicht nutzbar: {}", self.cuda.text()));
+                    self.error = Some(format!(
+                        "CUDA installiert, aber nicht nutzbar: {}",
+                        self.cuda.text()
+                    ));
                 }
             }
             Err(e) => {
@@ -2685,6 +2862,16 @@ fn path_row_impl(
         }
     });
     changed
+}
+
+/// Die letzten `n` Zeichen von `s` (mit „…“ davor, wenn gekürzt) – für Zwischenstände.
+fn shorten(s: &str, n: usize) -> String {
+    let count = s.chars().count();
+    if count <= n {
+        return s.to_string();
+    }
+    let tail: String = s.chars().skip(count - n).collect();
+    format!("…{tail}")
 }
 
 /// Alle `<lora:…>`-Tags eines Prompts (zum Erhalten beim Ersetzen des Textes).

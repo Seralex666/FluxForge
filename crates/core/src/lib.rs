@@ -24,6 +24,7 @@ pub mod params;
 pub mod prompt;
 pub mod schedule;
 pub mod seed;
+pub mod translate;
 
 /// FLUX-spezifische Konstanten.
 pub mod flux {

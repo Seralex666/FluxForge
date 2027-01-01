@@ -199,3 +199,17 @@ pub const FLUX2_PATHS: &str =
     "FLUX.2 Klein 4B als Einzeldatei (z. B. flux-2-klein-4b.safetensors von\n\
 Comfy-Org) oder GGUF. Wird beim ersten Start einmalig nach Q8 quantisiert (~4 GB).\n\
 Text-Encoder: derselbe Qwen3-4B wie bei Z-Image. VAE: flux2-vae.safetensors (eigene VAE).";
+
+pub const TRANSLATE: &str =
+    "Übersetzt Prompt und Negativ-Prompt ins Englische – du kannst auf Deutsch\n\
+(oder einer anderen Sprache) schreiben. Wichtig vor allem für FLUX.1: dessen Text-Encoder\n\
+T5 und CLIP sind fast nur auf Englisch trainiert. FLUX.2 Klein und Z-Image lesen mit Qwen3\n\
+auch Deutsch, bei kniffligen Details ist Englisch dort aber oft etwas genauer.\n\
+Es übersetzt ein Qwen-Modell, das FluxForge schon hat: Qwen3-4B (Text-Encoder von FLUX.2\n\
+Klein/Z-Image, dieselben Gewichte, kein zweiter Download) oder sonst Qwen3-VL (Bild → Prompt).\n\
+Erstes Mal: Modell laden (bis ~1 min von der HDD), danach wenige Sekunden je Prompt.\n\
+LoRA-Tags bleiben unverändert, Text in Anführungszeichen (Schrift im Bild) auch.\n\
+Gleicher Text ergibt immer dieselbe Übersetzung. Das Original kannst du zurückholen.";
+
+pub const TRANSLATE_UNDO: &str =
+    "Prompt und Negativ-Prompt wie vor der Übersetzung wiederherstellen.";
