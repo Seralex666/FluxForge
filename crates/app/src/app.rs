@@ -87,6 +87,8 @@ pub struct App {
     show_downloads: bool,
     /// Im Download-Fenster angehakte Modelle.
     dl_pick: Vec<ModelKind>,
+    /// Einzeln angehakte Dateien (z. B. nur T5, CLIP-L, VAE).
+    dl_extra: Vec<downloads::Slot>,
     /// Laufender Download.
     download: Option<Download>,
     /// CUDA-Laufzeit: gefunden, fehlt oder kein NVIDIA-Treiber.
@@ -162,6 +164,7 @@ impl App {
             // Frischer PC: gleich anbieten, das gewählte Modell zu laden.
             show_downloads: first_start || cuda == CudaState::Missing,
             dl_pick: vec![start_model],
+            dl_extra: Vec::new(),
             download: None,
             cuda,
             cuda_install: None,
@@ -489,11 +492,16 @@ impl App {
         let Some(src) = &self.caption_src else {
             return;
         };
-        if self.cfg.models.caption_model.is_none() {
+        if !downloads::caption_ready(&self.cfg.models) {
             self.error = Some(
-                "Kein Bild-zu-Text-Modell gewählt (Einstellungen → Modelle → Bild zu Text)".into(),
+                "Für Bild → Prompt fehlt noch Qwen3-VL – im Fenster „Modelle herunterladen“ \
+                 laden (8,9 GB) oder unter Einstellungen → Modelle → Bild zu Text eintragen."
+                    .into(),
             );
-            self.show_settings = true;
+            if !self.dl_extra.contains(&downloads::Slot::Caption) {
+                self.dl_extra.push(downloads::Slot::Caption);
+            }
+            self.show_downloads = true;
             return;
         }
         self.error = None;
@@ -1867,7 +1875,12 @@ impl App {
                 DlMsg::FileDone { idx, path } => {
                     d.done[idx] = true;
                     let f = d.files[idx];
-                    *f.slot.get_mut(&mut self.cfg.models) = Some(path.clone());
+                    if f.slot == downloads::Slot::Caption {
+                        // Bild → Prompt: der Ordner zählt, nicht die einzelne Datei.
+                        self.cfg.models.caption_model = path.parent().map(Path::to_path_buf);
+                    } else {
+                        *f.slot.get_mut(&mut self.cfg.models) = Some(path.clone());
+                    }
                     self.log
                         .push(format!("Heruntergeladen: {}", path.display()));
                     changed = true;
@@ -2080,8 +2093,68 @@ impl App {
                         ui.label(RichText::new(downloads::license(k)).small().weak());
                         ui.end_row();
                     }
+                    // Bild → Prompt (Qwen3-VL), unabhängig vom Bildmodell.
+                    let ready = downloads::caption_ready(&self.cfg.models);
+                    let mut on = self.dl_extra.contains(&downloads::Slot::Caption);
+                    ui.add_enabled_ui(!ready, |ui| {
+                        if ui
+                            .checkbox(&mut on, "Bild → Prompt (Qwen3-VL 4B)")
+                            .on_hover_text("Beschreibt ein Bild als Prompt (Tab „Bild → Prompt“)")
+                            .changed()
+                        {
+                            if on {
+                                self.dl_extra.push(downloads::Slot::Caption);
+                            } else {
+                                self.dl_extra.retain(|&x| x != downloads::Slot::Caption);
+                            }
+                        }
+                    });
+                    if ready {
+                        ui.label(RichText::new("✔ vorhanden").color(Color32::from_rgb(90, 180, 90)));
+                    } else {
+                        let miss: Vec<_> = downloads::CAPTION_FILES
+                            .iter()
+                            .copied()
+                            .filter(|f| !downloads::file_ok(&self.cfg.models, f))
+                            .collect();
+                        ui.label(downloads::human(downloads::pending_bytes(&miss, &models_dir)));
+                    }
+                    ui.label(RichText::new("Apache-2.0 (Qwen)").small().weak());
+                    ui.end_row();
                 });
-                let files = downloads::missing(&self.cfg.models, &self.dl_pick);
+                egui::CollapsingHeader::new("Einzelne Dateien (z. B. T5, CLIP-L, VAE)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Für ein eigenes Modell, dem nur Text-Encoder oder VAE fehlen.")
+                                .small()
+                                .weak(),
+                        );
+                        egui::Grid::new("dl_files").num_columns(2).striped(true).show(ui, |ui| {
+                            for f in downloads::ALL.into_iter().filter(|f| f.slot != downloads::Slot::Caption) {
+                                let have = downloads::file_present(&self.cfg.models, f.slot);
+                                let mut on = have || self.dl_extra.contains(&f.slot);
+                                ui.add_enabled_ui(!have, |ui| {
+                                    if ui.checkbox(&mut on, f.label).changed() {
+                                        if on {
+                                            self.dl_extra.push(f.slot);
+                                        } else {
+                                            self.dl_extra.retain(|&x| x != f.slot);
+                                        }
+                                    }
+                                });
+                                if have {
+                                    ui.label(RichText::new("✔ vorhanden").color(Color32::from_rgb(90, 180, 90)));
+                                } else if f.size == 0 {
+                                    ui.label("< 20 MB");
+                                } else {
+                                    ui.label(downloads::human(downloads::pending_bytes(&[f], &models_dir)));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                let files = downloads::missing_with(&self.cfg.models, &self.dl_pick, &self.dl_extra);
                 let bytes = downloads::pending_bytes(&files, &models_dir);
                 ui.separator();
                 ui.horizontal(|ui| {

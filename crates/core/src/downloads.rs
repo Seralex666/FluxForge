@@ -27,6 +27,8 @@ pub enum Slot {
     Flux2Klein,
     Flux2KleinBase,
     Flux2Vae,
+    /// Bild → Prompt (Qwen3-VL): mehrere Dateien in einem Ordner.
+    Caption,
 }
 
 impl Slot {
@@ -43,6 +45,7 @@ impl Slot {
             Slot::Flux2Klein => &m.flux2_klein,
             Slot::Flux2KleinBase => &m.flux2_klein_base,
             Slot::Flux2Vae => &m.flux2_vae,
+            Slot::Caption => &m.caption_model,
         }
     }
 
@@ -59,6 +62,7 @@ impl Slot {
             Slot::Flux2Klein => &mut m.flux2_klein,
             Slot::Flux2KleinBase => &mut m.flux2_klein_base,
             Slot::Flux2Vae => &mut m.flux2_vae,
+            Slot::Caption => &mut m.caption_model,
         }
     }
 
@@ -184,7 +188,37 @@ pub const FLUX2_VAE: ModelFile = ModelFile {
     slot: Slot::Flux2Vae,
 };
 
-pub const ALL: [ModelFile; 11] = [
+/// Bild → Prompt: Qwen3-VL-4B-Instruct (Apache-2.0), nur die Dateien, die
+/// FluxForge liest. Alle landen in `qwen3-vl-4b-instruct/`.
+pub const CAPTION_DIR: &str = "qwen3-vl-4b-instruct";
+const fn caption(label: &'static str, path: &'static str, size: u64, rel: &'static str) -> ModelFile {
+    ModelFile {
+        label,
+        repo: "Qwen/Qwen3-VL-4B-Instruct",
+        path,
+        size,
+        rel,
+        slot: Slot::Caption,
+    }
+}
+pub const CAPTION_FILES: [ModelFile; 4] = [
+    caption("Bild → Prompt: config.json", "config.json", 1_505, "qwen3-vl-4b-instruct/config.json"),
+    caption("Bild → Prompt: Tokenizer", "tokenizer.json", 7_032_403, "qwen3-vl-4b-instruct/tokenizer.json"),
+    caption(
+        "Bild → Prompt: Qwen3-VL 4B (Teil 1)",
+        "model-00001-of-00002.safetensors",
+        4_967_229_296,
+        "qwen3-vl-4b-instruct/model-00001-of-00002.safetensors",
+    ),
+    caption(
+        "Bild → Prompt: Qwen3-VL 4B (Teil 2)",
+        "model-00002-of-00002.safetensors",
+        3_908_490_048,
+        "qwen3-vl-4b-instruct/model-00002-of-00002.safetensors",
+    ),
+];
+
+pub const ALL: [ModelFile; 15] = [
     FLUX1_GGUF,
     T5,
     CLIP_L,
@@ -196,6 +230,10 @@ pub const ALL: [ModelFile; 11] = [
     FLUX2_KLEIN,
     FLUX2_KLEIN_BASE,
     FLUX2_VAE,
+    CAPTION_FILES[0],
+    CAPTION_FILES[1],
+    CAPTION_FILES[2],
+    CAPTION_FILES[3],
 ];
 
 /// Alle Dateien, die ein Modell braucht.
@@ -258,16 +296,68 @@ fn tokenizer_found(m: &ModelPaths) -> bool {
     qwen3_tokenizer_candidates(m, enc).iter().any(|p| p.is_file())
 }
 
+/// Ist die Datei eines Slots schon da (Tokenizer auch neben dem Text-Encoder)?
+pub fn file_present(paths: &ModelPaths, slot: Slot) -> bool {
+    match slot {
+        Slot::Qwen3Tokenizer => tokenizer_found(paths),
+        s => s.present(paths),
+    }
+}
+
+/// Ist genau diese Datei schon da? Für Bild → Prompt zählt der eingetragene
+/// (oder gefundene) Modellordner, sonst wie [`file_present`].
+pub fn file_ok(paths: &ModelPaths, f: &ModelFile) -> bool {
+    if f.slot != Slot::Caption {
+        return file_present(paths, f.slot);
+    }
+    let Some(dir) = paths
+        .caption_model
+        .clone()
+        .filter(|d| d.is_dir())
+        .or_else(crate::config::find_caption_model)
+    else {
+        return false;
+    };
+    let name = Path::new(f.rel).file_name().unwrap_or_default();
+    if dir.join(name).is_file() {
+        return true;
+    }
+    // Eigener Ordner mit anders aufgeteilten Gewichten: vollständig, wenn es
+    // config, tokenizer und mindestens eine safetensors-Datei gibt.
+    f.path.ends_with(".safetensors")
+        && dir.join("config.json").is_file()
+        && std::fs::read_dir(&dir).is_ok_and(|mut it| {
+            it.any(|e| {
+                e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
+            })
+        })
+}
+
+/// Bild → Prompt: alle Dateien da?
+pub fn caption_ready(paths: &ModelPaths) -> bool {
+    CAPTION_FILES.iter().all(|f| file_ok(paths, f))
+}
+
+/// Fehlende Dateien für `models` plus einzeln gewählte `extra`-Slots
+/// (jede nur einmal, in Katalog-Reihenfolge).
+pub fn missing_with(paths: &ModelPaths, models: &[ModelKind], extra: &[Slot]) -> Vec<ModelFile> {
+    let mut out = missing(paths, models);
+    for f in ALL {
+        if extra.contains(&f.slot) && !file_ok(paths, &f) && !out.iter().any(|o| o.rel == f.rel) {
+            out.push(f);
+        }
+    }
+    out.sort_by_key(|f| ALL.iter().position(|a| a.rel == f.rel));
+    out
+}
+
 /// Dateien, die für `models` fehlen (jede nur einmal, in Katalog-Reihenfolge).
 /// FLUX.1-dev ist auch mit einer eigenen safetensors-Datei vollständig.
 pub fn missing(paths: &ModelPaths, models: &[ModelKind]) -> Vec<ModelFile> {
     let mut out: Vec<ModelFile> = Vec::new();
     for &m in models {
         for f in files_for(m) {
-            let ok = match f.slot {
-                Slot::Qwen3Tokenizer => tokenizer_found(paths),
-                s => s.present(paths),
-            };
+            let ok = file_present(paths, f.slot);
             if !ok && !out.iter().any(|o| o.slot == f.slot) {
                 out.push(f);
             }
@@ -299,7 +389,12 @@ pub fn adopt_existing(paths: &mut ModelPaths, models_dir: &Path) -> usize {
         let complete = std::fs::metadata(&t)
             .map(|m| m.is_file() && (f.size == 0 || m.len() == f.size))
             .unwrap_or(false);
-        if complete && !f.slot.present(paths) {
+        if complete && f.slot == Slot::Caption {
+            if paths.caption_model.is_none() {
+                paths.caption_model = t.parent().map(Path::to_path_buf);
+                n += 1;
+            }
+        } else if complete && !f.slot.present(paths) {
             *f.slot.get_mut(paths) = Some(t);
             n += 1;
         }
@@ -374,5 +469,24 @@ mod tests {
         assert!(!miss.iter().any(|f| f.slot == Slot::Qwen3Tokenizer));
         assert!(miss.iter().any(|f| f.slot == Slot::Vae));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caption_files_come_together() {
+        let p = ModelPaths::default();
+        let files = missing_with(&p, &[], &[Slot::Caption]);
+        assert_eq!(files.len(), 4);
+        assert!(files.iter().all(|f| f.rel.starts_with(CAPTION_DIR)));
+    }
+
+    #[test]
+    fn single_files_can_be_added() {
+        let p = ModelPaths::default();
+        let files = missing_with(&p, &[], &[Slot::T5, Slot::ClipL, Slot::Vae]);
+        let slots: Vec<_> = files.iter().map(|f| f.slot).collect();
+        assert_eq!(slots, [Slot::T5, Slot::ClipL, Slot::Vae]);
+        // Mit FLUX.1 zusammen: nichts doppelt.
+        let both = missing_with(&p, &[ModelKind::Flux1Dev], &[Slot::Vae]);
+        assert_eq!(both.len(), files_for(ModelKind::Flux1Dev).len());
     }
 }
