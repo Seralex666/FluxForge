@@ -68,8 +68,11 @@ enum PromptField {
 struct Translation {
     /// Läuft gerade (seit wann)?
     busy: Option<Instant>,
-    /// Felder in Auftragsreihenfolge.
-    fields: Vec<PromptField>,
+    /// Felder in Auftragsreihenfolge, mit dem abgeschickten Text.
+    fields: Vec<(PromptField, String)>,
+    /// Fertige Übersetzungen je Feld. Eingetragen wird erst am Ende und nur, wenn alle
+    /// fertig sind (Abbruch oder Fehler ändern nichts).
+    results: Vec<Option<String>>,
     /// Zwischenstand der laufenden Übersetzung.
     live: String,
     /// (Prompt, Negativ) vor und nach der Übersetzung. „Original“ gibt es nur, solange
@@ -362,10 +365,8 @@ impl App {
             Event::Caption { text, done: _ } => self.caption_text = text,
             Event::Translation { index, text, done } => {
                 if done {
-                    match self.translation.fields.get(index) {
-                        Some(PromptField::Prompt) => self.cfg.last_params.prompt = text,
-                        Some(PromptField::Negative) => self.cfg.last_params.negative_prompt = text,
-                        None => {}
+                    if let Some(r) = self.translation.results.get_mut(index) {
+                        *r = Some(text);
                     }
                     self.translation.live.clear();
                 } else {
@@ -1241,11 +1242,11 @@ impl App {
         let mut fields = Vec::new();
         let mut texts = Vec::new();
         if !p.prompt.trim().is_empty() {
-            fields.push(PromptField::Prompt);
+            fields.push((PromptField::Prompt, p.prompt.clone()));
             texts.push(p.prompt.clone());
         }
         if p.uses_true_cfg() && !p.negative_prompt.trim().is_empty() {
-            fields.push(PromptField::Negative);
+            fields.push((PromptField::Negative, p.negative_prompt.clone()));
             texts.push(p.negative_prompt.clone());
         }
         if texts.is_empty() {
@@ -1253,30 +1254,46 @@ impl App {
         }
         self.translation = Translation {
             busy: Some(Instant::now()),
+            results: vec![None; fields.len()],
             fields,
             live: String::new(),
-            undo: Some((
-                (p.prompt.clone(), p.negative_prompt.clone()),
-                (String::new(), String::new()),
-            )),
+            undo: None,
         };
         self.worker.send(Command::Translate(texts));
     }
 
-    /// Nach dem Ende (auch Fehler/Abbruch): Stand für „Original“ merken.
+    /// Nach dem Ende: Übersetzungen eintragen, wenn alle fertig sind, und zwar nur in
+    /// Felder, die seit dem Abschicken unverändert sind (sonst gewinnt die neue Eingabe).
+    /// „Original“ stellt genau den Stand davor wieder her.
     fn finish_translation(&mut self) {
         if self.translation.busy.take().is_none() {
             return;
         }
         self.translation.live.clear();
-        let now = (
+        let fields = std::mem::take(&mut self.translation.fields);
+        let results = std::mem::take(&mut self.translation.results);
+        if results.iter().any(Option::is_none) {
+            return; // Abbruch oder Fehler
+        }
+        let before = (
             self.cfg.last_params.prompt.clone(),
             self.cfg.last_params.negative_prompt.clone(),
         );
-        match self.translation.undo.take() {
-            // Nichts geändert (Fehler, Abbruch oder schon Englisch): kein „Original“.
-            Some((before, _)) if before != now => self.translation.undo = Some((before, now)),
-            _ => {}
+        for ((field, sent), r) in fields.into_iter().zip(results.into_iter().flatten()) {
+            let target = match field {
+                PromptField::Prompt => &mut self.cfg.last_params.prompt,
+                PromptField::Negative => &mut self.cfg.last_params.negative_prompt,
+            };
+            if *target == sent {
+                *target = r;
+            }
+        }
+        let after = (
+            self.cfg.last_params.prompt.clone(),
+            self.cfg.last_params.negative_prompt.clone(),
+        );
+        if before != after {
+            self.translation.undo = Some((before, after));
         }
         self.save_config();
     }
