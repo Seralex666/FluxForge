@@ -29,10 +29,16 @@ aber konzentriert auf das Wesentliche: eine EXE, kein Python, kein Browser.
 
 ## Fertige Windows-Version
 
-Unter [Releases → „FluxForge Test-Build“](https://github.com/Seralex666/FluxForge/releases/tag/test-build)
-liegt nach jedem Push eine ZIP mit `fluxforge.exe` und allen nötigen CUDA-DLLs
-(gebaut von `.github/workflows/windows.yml`). Entpacken, starten, Modelle laden –
-auf dem Ziel-PC braucht es nur einen aktuellen NVIDIA-Treiber (570 oder neuer).
+Unter [Releases](https://github.com/Seralex666/FluxForge/releases/latest) liegt nur
+`fluxforge.exe` (gebaut von `.github/workflows/windows.yml`, Tag `v*`; jeder Push baut
+zusätzlich den Vorab-Stand [„test-build“](https://github.com/Seralex666/FluxForge/releases/tag/test-build)).
+In einen eigenen Ordner legen und starten. Beim ersten Start bietet das Fenster
+„Modelle herunterladen“ oben **CUDA installieren** an: rund 700 MB offizielle
+NVIDIA-Pakete (cudart, cuBLAS, cuRAND, NVRTC von PyPI, Version und SHA-256 fest im
+Programm), entpackt nach `cuda\` neben der EXE. Die EXE lädt diese DLLs verzögert und
+startet deshalb auch ohne sie. Auf dem PC braucht es nur einen NVIDIA-Treiber ab 570
+und eine Karte ab RTX 30xx. Andere Grafikkarten (Vulkan) und reiner Prozessor-Betrieb
+kommen später.
 
 Dokumentation:
 

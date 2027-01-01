@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "fluxforge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1663,12 +1663,14 @@ dependencies = [
  "log",
  "rfd",
  "serde_json",
+ "sha2",
  "ureq",
+ "zip",
 ]
 
 [[package]]
 name = "fluxforge-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1685,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "fluxforge-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -6120,6 +6122,7 @@ checksum = "e3476fd497ac8af5b1ec7b51acab7bef380f7e8dd8e0487595bafd839417a302"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
+ "flate2",
  "getrandom 0.4.3",
  "indexmap",
  "libc",

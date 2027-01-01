@@ -1,11 +1,13 @@
-# Baut FluxForge für Windows mit CUDA und legt eine fertige ZIP bereit
-# (fluxforge.exe + die nötigen CUDA-Laufzeit-DLLs). Auf dem Ziel-PC braucht es nur
-# einen aktuellen NVIDIA-Treiber – kein Rust, kein CUDA Toolkit, kein Visual Studio.
+# Baut fluxforge.exe für Windows mit CUDA. Die EXE lädt die CUDA-DLLs verzögert
+# und installiert sie beim ersten Start selbst nach (NVIDIA-Pakete von PyPI).
+# Auf dem Ziel-PC braucht es nur einen aktuellen NVIDIA-Treiber.
+# Branch-Push → Vorab-Release „test-build“, Tag v* → echtes Release.
 name: Windows-Build
 
 on:
   push:
     branches: [main, "claude/**"]
+    tags: ["v*"]
     paths-ignore: ["docs/**", "**.md"]
   workflow_dispatch:
 
@@ -53,41 +55,40 @@ jobs:
           arch: x64
       - uses: Swatinem/rust-cache@v2
         with:
-          key: cuda-12.8.1-sm86
+          key: cuda-12.8.1-sm86-crt-static
       - name: Bauen
         shell: pwsh
         run: |
           nvcc --version
           cargo build --release --features cuda
-      - name: Paket zusammenstellen
+      - name: EXE prüfen
         shell: pwsh
         run: |
-          $out = "FluxForge"
-          New-Item -ItemType Directory -Force $out | Out-Null
-          Copy-Item target\release\fluxforge.exe $out\
-          $bin = Join-Path $env:CUDA_PATH "bin"
-          foreach ($pat in "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "curand64_*.dll", "nvrtc64_*.dll", "nvrtc-builtins64_*.dll") {
-            Get-ChildItem $bin -Filter $pat | Where-Object { $_.Name -notlike "*alt*" } | ForEach-Object { Copy-Item $_.FullName $out\ }
+          $dump = dumpbin /dependents target\release\fluxforge.exe | Out-String
+          Write-Host $dump
+          # Normale Importe stehen vor dem Abschnitt „delay load dependencies“.
+          $normal = ($dump -split "delay load dependencies")[0]
+          foreach ($dll in "nvcuda.dll", "cudart64_12.dll", "cublas64_12.dll", "curand64_10.dll", "nvrtc64_120_0.dll") {
+            if ($normal -match [regex]::Escape($dll)) { throw "$dll wird nicht verzögert geladen" }
           }
-          Write-Host "Abhängigkeiten der EXE:"
-          dumpbin /dependents "$out\fluxforge.exe"
-          Copy-Item packaging\windows\LIESMICH.txt $out\
-          Copy-Item packaging\windows\FluxForge-starten.bat $out\
-          Get-ChildItem $out | Format-Table Name, Length
-          Compress-Archive -Path $out -DestinationPath FluxForge-windows-cuda.zip -CompressionLevel Optimal
+          if ($normal -match "VCRUNTIME140") { Write-Warning "EXE braucht die Visual-C++-Laufzeit" }
+          Copy-Item target\release\fluxforge.exe fluxforge.exe
+          Get-Item fluxforge.exe | Format-Table Name, Length
       - uses: actions/upload-artifact@v4
         with:
-          name: FluxForge-windows-cuda
-          path: FluxForge-windows-cuda.zip
+          name: fluxforge-exe
+          path: fluxforge.exe
           retention-days: 30
-      # Neuester Stand als Vorab-Release „test-build“ (immer überschrieben).
+      # Branch-Push: neuester Stand als Vorab-Release „test-build“ (immer überschrieben).
       # Ein bestehender Tag wandert nicht von selbst mit, also erst umsetzen.
       - name: Tag test-build verschieben
+        if: github.ref_type == 'branch'
         shell: bash
         run: |
           git tag -f test-build "$GITHUB_SHA"
           git push -f origin refs/tags/test-build
-      - name: Release aktualisieren
+      - name: Test-Build aktualisieren
+        if: github.ref_type == 'branch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: test-build
@@ -95,10 +96,16 @@ jobs:
           target_commitish: ${{ github.sha }}
           prerelease: true
           make_latest: false
-          files: FluxForge-windows-cuda.zip
-          body: |
-            Automatischer Windows-Build von `${{ github.ref_name }}` (Commit ${{ github.sha }}).
-
-            **Installation:** ZIP entpacken, `fluxforge.exe` starten. Beim ersten Start bietet
-            FluxForge an, die Modelle herunterzuladen (FLUX.1-dev, FLUX.2 Klein 4B,
-            Z-Image Turbo/Base). Voraussetzung: NVIDIA-Grafikkarte ab RTX 30xx mit aktuellem Treiber.
+          files: fluxforge.exe
+          body_path: packaging/windows/RELEASE.md
+      # Tag v*: echtes Release.
+      - name: Release veröffentlichen
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: FluxForge ${{ github.ref_name }}
+          prerelease: false
+          make_latest: true
+          files: fluxforge.exe
+          body_path: packaging/windows/RELEASE.md

@@ -2104,9 +2104,22 @@ fn file_name(p: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Ob CUDA angefasst werden darf. Die Windows-EXE lädt die CUDA-DLLs verzögert;
+/// fehlen sie, würde schon der erste Aufruf das Programm beenden. Die App
+/// schaltet CUDA deshalb erst frei, wenn Treiber und Laufzeit da sind.
+static CUDA_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_cuda_enabled(on: bool) {
+    CUDA_ENABLED.store(on, Ordering::Relaxed);
+}
+
+pub fn cuda_enabled() -> bool {
+    CUDA_ENABLED.load(Ordering::Relaxed)
+}
+
 fn pick_device(_idx: usize) -> Device {
     #[cfg(feature = "cuda")]
-    {
+    if cuda_enabled() {
         match Device::new_cuda(_idx) {
             Ok(d) => return d,
             Err(e) => log::warn!("CUDA nicht verfügbar ({e}), nutze CPU"),

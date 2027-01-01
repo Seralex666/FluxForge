@@ -1,6 +1,7 @@
 //! Hauptfenster: links Tabs (Prompt, Sampling, LoRAs, Bild → Prompt) mit festem
 //! „Generieren“ unten, in der Mitte Bild + Galerie.
 
+use crate::cuda_setup::{self, CudaInstall, CudaState};
 use crate::download::{DlMsg, Download};
 use crate::help;
 use crate::worker::{Command, Message, Worker};
@@ -88,6 +89,10 @@ pub struct App {
     dl_pick: Vec<ModelKind>,
     /// Laufender Download.
     download: Option<Download>,
+    /// CUDA-Laufzeit: gefunden, fehlt oder kein NVIDIA-Treiber.
+    cuda: CudaState,
+    /// Laufende CUDA-Installation.
+    cuda_install: Option<CudaInstall>,
 }
 
 impl App {
@@ -108,6 +113,9 @@ impl App {
         // Schon heruntergeladene Modelle (z. B. nach einem Abbruch) eintragen.
         let mdir = cfg.models_dir();
         let worker_paths_note = downloads::adopt_existing(&mut cfg.models, &mdir);
+        // Vor der Engine: CUDA nur freischalten, wenn Treiber und DLLs da sind.
+        let cuda = cuda_setup::activate(&fluxforge_core::config::app_home());
+        log::info!("{}", cuda.text());
         let worker = Worker::spawn(
             cfg.models.clone(),
             cfg.performance.clone(),
@@ -152,9 +160,11 @@ impl App {
             error: None,
             show_settings: false,
             // Frischer PC: gleich anbieten, das gewählte Modell zu laden.
-            show_downloads: first_start,
+            show_downloads: first_start || cuda == CudaState::Missing,
             dl_pick: vec![start_model],
             download: None,
+            cuda,
+            cuda_install: None,
             megapixels: aspect::nearest_megapixels(cfg.last_params.width, cfg.last_params.height),
             forge_root: String::new(),
             token_cache: (String::new(), None),
@@ -1889,6 +1899,109 @@ impl App {
         }
     }
 
+    /// CUDA-Installation verfolgen; danach freischalten und die Engine neu starten.
+    fn poll_cuda_install(&mut self, ctx: &egui::Context) {
+        let Some(inst) = self.cuda_install.as_mut() else {
+            return;
+        };
+        let Some(res) = inst.poll() else {
+            return;
+        };
+        self.cuda_install = None;
+        match res {
+            Ok(()) => {
+                self.cuda = cuda_setup::activate(&fluxforge_core::config::app_home());
+                self.log.push(self.cuda.text());
+                if matches!(self.cuda, CudaState::Ready(_)) {
+                    // Die alte Engine lief auf dem Prozessor: neu starten.
+                    self.device = "startet…".into();
+                    self.worker = Worker::spawn(
+                        self.cfg.models.clone(),
+                        self.cfg.performance.clone(),
+                        ctx.clone(),
+                    );
+                    self.error = None;
+                } else {
+                    self.error = Some(format!("CUDA installiert, aber nicht nutzbar: {}", self.cuda.text()));
+                }
+            }
+            Err(e) => {
+                self.log.push(e.clone());
+                self.error = Some(e);
+            }
+        }
+    }
+
+    /// Abschnitt „Grafikkarte“ oben im Download-Fenster.
+    fn ui_cuda_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Grafikkarte (NVIDIA CUDA)");
+        if let Some(inst) = &self.cuda_install {
+            let (a, b) = inst.total();
+            ui.label(format!(
+                "CUDA wird installiert: {} von {} · {}/s",
+                downloads::human(a),
+                downloads::human(b),
+                downloads::human(inst.rate as u64)
+            ));
+            ui.add(egui::ProgressBar::new(a as f32 / b.max(1) as f32).show_percentage());
+            for (i, p) in fluxforge_core::cuda_runtime::PACKAGES.iter().enumerate() {
+                let (x, y) = inst.progress[i];
+                let state = if inst.done[i] {
+                    "✔".to_string()
+                } else if i == inst.current && x > 0 {
+                    format!("{:.0} %", 100.0 * x as f64 / y.max(1) as f64)
+                } else {
+                    "wartet".to_string()
+                };
+                ui.horizontal(|ui| {
+                    ui.label(p.label);
+                    ui.label(RichText::new(downloads::human(p.size)).weak());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(state)
+                    });
+                });
+            }
+            if ui.button("Abbrechen").clicked() {
+                inst.cancel();
+            }
+            return;
+        }
+        match &self.cuda {
+            CudaState::Ready(_) => {
+                ui.label(RichText::new("✔ CUDA bereit").color(Color32::from_rgb(90, 180, 90)));
+            }
+            CudaState::Missing => {
+                ui.label(
+                    "NVIDIA-Karte erkannt. Damit FluxForge auf ihr rechnet, fehlen noch die \
+                     CUDA-Bibliotheken von NVIDIA (einmalig, offizielle Pakete, mit Prüfsumme).",
+                );
+                let text = format!(
+                    "⬇ CUDA installieren ({})",
+                    downloads::human(fluxforge_core::cuda_runtime::total_bytes())
+                );
+                if ui.button(RichText::new(text).strong()).clicked() {
+                    self.log.push("Installiere CUDA-Laufzeit…".into());
+                    self.cuda_install = Some(CudaInstall::start(
+                        fluxforge_core::config::app_home(),
+                        ctx.clone(),
+                    ));
+                }
+                ui.label(
+                    RichText::new(
+                        "Landet im Ordner „cuda“ neben fluxforge.exe. Lizenz: NVIDIA CUDA \
+                         Toolkit EULA (weitergabe erlaubt).",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
+            other => {
+                ui.label(RichText::new(other.text()).color(Color32::from_rgb(220, 160, 60)));
+            }
+        }
+        ui.separator();
+    }
+
     fn ui_downloads(&mut self, ctx: &egui::Context) {
         let mut open = self.show_downloads;
         let models_dir = self.cfg.models_dir();
@@ -1896,6 +2009,7 @@ impl App {
             .open(&mut open)
             .default_width(560.0)
             .show(ctx, |ui| {
+                self.ui_cuda_section(ui, ctx);
                 if let Some(d) = &self.download {
                     let (a, b) = d.total();
                     ui.label(format!(
@@ -2256,6 +2370,7 @@ impl eframe::App for App {
             self.ui_settings(&ctx);
         }
         self.poll_download();
+        self.poll_cuda_install(&ctx);
         if self.show_downloads {
             self.ui_downloads(&ctx);
         }

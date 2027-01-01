@@ -80,7 +80,7 @@ impl Download {
     }
 }
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig};
     ureq::Agent::config_builder()
         // Zertifikate aus dem Betriebssystem (Windows-Zertifikatsspeicher; auch Firmen-Proxys).
@@ -110,7 +110,7 @@ fn run(
         let target = f.target(dir);
         let mut tries = 0;
         loop {
-            match fetch(&agent, f, &target, idx, cancel, send) {
+            match fetch(&agent, &f.url(), f.size, f.label, &target, idx, cancel, send) {
                 Ok(()) => break,
                 Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
                 Err(e) if tries < 4 => {
@@ -126,9 +126,14 @@ fn run(
     Ok(())
 }
 
-fn fetch(
+/// Eine Datei nach `target` laden (über `<target>.part`, fortsetzbar).
+/// `size` 0 = unbekannt.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fetch(
     agent: &ureq::Agent,
-    f: &ModelFile,
+    url: &str,
+    size: u64,
+    label: &str,
     target: &Path,
     idx: usize,
     cancel: &AtomicBool,
@@ -136,7 +141,7 @@ fn fetch(
 ) -> anyhow::Result<()> {
     use anyhow::Context;
     if let Ok(m) = std::fs::metadata(target) {
-        if m.is_file() && (f.size == 0 || m.len() == f.size) {
+        if m.is_file() && (size == 0 || m.len() == size) {
             send(DlMsg::Progress {
                 idx,
                 done: m.len(),
@@ -151,23 +156,23 @@ fn fetch(
     }
     let part = part_file(target);
     let mut offset = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    if f.size > 0 && offset > f.size {
+    if size > 0 && offset > size {
         offset = 0;
     }
-    if f.size > 0 && offset == f.size {
+    if size > 0 && offset == size {
         std::fs::rename(&part, target)?;
         return Ok(());
     }
-    let mut req = agent.get(f.url());
+    let mut req = agent.get(url);
     if offset > 0 {
         req = req.header("Range", format!("bytes={offset}-"));
     }
-    let resp = req.call().with_context(|| f.url())?;
+    let resp = req.call().with_context(|| url.to_string())?;
     let status = resp.status().as_u16();
     if status == 200 {
         offset = 0; // Server ignoriert Range: von vorn
     } else if status != 206 {
-        anyhow::bail!("HTTP {status} für {}", f.url());
+        anyhow::bail!("HTTP {status} für {}", url);
     }
     let header = |name: &str| {
         resp.headers()
@@ -182,17 +187,17 @@ fn fetch(
         .then(|| header("content-range"))
         .flatten()
         .and_then(|v| content_range_total(&v));
-    let total = match (range_total, len, f.size) {
+    let total = match (range_total, len, size) {
         (Some(t), _, _) => t,
         (None, _, s) if s > 0 => s,
         (None, Some(l), _) => offset + l,
         (None, None, _) => 0,
     };
-    if f.size > 0 && total != f.size {
+    if size > 0 && total != size {
         log::warn!(
             "{}: Server meldet {total} Bytes, erwartet {} – nehme den Serverwert",
-            f.label,
-            f.size
+            label,
+            size
         );
     }
     let mut file = std::fs::OpenOptions::new()
