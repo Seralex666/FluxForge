@@ -4,3 +4,4 @@
 *.gguf
 /outputs
 fluxforge.toml
+fluxforge.log

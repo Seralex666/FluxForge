@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "fluxforge"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1661,6 +1661,7 @@ dependencies = [
  "fluxforge-engine",
  "image",
  "log",
+ "pollster",
  "rfd",
  "serde_json",
  "sha2",
@@ -1670,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "fluxforge-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1687,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "fluxforge-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -4043,7 +4044,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

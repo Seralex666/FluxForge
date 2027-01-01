@@ -10,6 +10,10 @@ und `fluxforge.toml`.
 2. Modelle anhaken (FLUX.1-dev, FLUX.2 Klein 4B / Base, Z-Image Turbo / Base) und laden.
    Ein abgebrochener Download macht beim nächsten Mal weiter.
 
+**Startet nicht?** Bei „Der Computer wurde durch Windows geschützt“ auf „Weitere Informationen“ →
+„Trotzdem ausführen“ klicken (die EXE ist nicht signiert). Bei einem Fehler zeigt FluxForge ein
+Fenster mit der Meldung; alles Weitere steht in `fluxforge.log` neben der EXE.
+
 **Voraussetzung:** NVIDIA-Grafikkarte ab RTX 30xx (8 GB VRAM, 12 GB empfohlen) mit aktuellem
 Treiber (570 oder neuer), 32 GB Arbeitsspeicher empfohlen. Andere Grafikkarten und reiner
 Prozessor-Betrieb folgen in einem späteren Release.

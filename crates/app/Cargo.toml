@@ -24,6 +24,7 @@ rfd.workspace = true
 serde_json.workspace = true
 ureq = { version = "3", features = ["platform-verifier"] }
 sha2.workspace = true
+pollster = "1"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [features]
