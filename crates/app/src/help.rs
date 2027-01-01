@@ -97,6 +97,16 @@ Kosten: das Referenzbild wird einmal mit der VAE kodiert (bleibt gemerkt, solang
 dasselbe ist); jeder Schritt rechnet mit mehr Tokens, bei 1 MP Referenz und 1 MP\n\
 Ausgabe etwa doppelt so lange.";
 
+pub const EDIT_MODE: &str = "Bearbeiten: Das Referenzbild wird geändert statt neu erfunden.\n\
+Die Ausgabe bekommt genau die Größe, mit der FLUX.2 das Bild sieht (höchstens 1 MP) –\n\
+so bleibt alles, was der Prompt nicht anspricht, möglichst gleich.\n\
+Im Prompt steht dann nur die Änderung: „mach den Himmel abendlich“, „sie lächelt“,\n\
+„entferne die Person rechts“. Ein neuer Seed liefert eine andere Variante derselben Änderung.";
+
+pub const EDIT_BUTTON: &str = "Dieses Bild mit FLUX.2 weiterbearbeiten: wird Referenzbild,\n\
+Ausgabegröße wie das Bild, dann im Prompt die Änderung beschreiben und „Generieren“.\n\
+Das Ergebnis lässt sich genauso wieder bearbeiten.";
+
 pub const REFERENCE_PICK: &str = "Referenzbild wählen (PNG, JPG, WebP).\n\
 Du kannst ein Bild auch direkt auf diesen Abschnitt ziehen.";
 

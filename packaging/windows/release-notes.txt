@@ -26,7 +26,8 @@ Oben in der Leiste umschalten. FluxForge merkt sich die Sampling-Werte je Modell
   (FLUX.1 und Z-Image; für Klein noch nicht)
 * **Bild → Prompt**: beschreibt ein vorhandenes Bild als Prompt (Qwen3-VL)
 * **Prompt übersetzen**: auf Deutsch schreiben, ein Klick macht Englisch daraus (Qwen)
-* **Referenzbild** bei FLUX.2 Klein: Bild laden und per Prompt sagen, was daraus werden soll
+* **Referenzbild und Bearbeiten** bei FLUX.2 Klein: Bild laden oder ein fertiges Bild nehmen
+  und per Prompt sagen, was daraus werden bzw. was sich ändern soll
 * PNGs speichern alle Einstellungen im Forge-Format; PNGs aus Forge oder FluxForge per
   Drag & Drop wieder einlesen
 * Modelle aus einer bestehenden Forge-Installation übernehmen (spart den Download)
@@ -66,6 +67,10 @@ Prozessor (sehr langsam). Andere Grafikkarten (Vulkan) folgen in einem späteren
   Kein zusätzlicher Download: es rechnet Qwen3-4B (Text-Encoder von FLUX.2 Klein/Z-Image,
   dieselben Gewichte) oder Qwen3-VL. LoRA-Tags und Text in Anführungszeichen bleiben,
   „↶ Original“ holt den deutschen Text zurück
+* **Bilder bearbeiten mit FLUX.2 Klein**: unter einem fertigen Bild „✏ Bearbeiten“ klicken,
+  im Prompt die Änderung beschreiben („mach den Himmel abendlich“, „entferne das Auto“) und
+  generieren. Die Ausgabe hat die Größe des Bilds, der Rest bleibt möglichst gleich; das
+  Ergebnis lässt sich genauso weiterbearbeiten
 * **Referenzbild für FLUX.2 Klein** (Prompt-Tab): Bild wählen, aus der Galerie nehmen oder
   hineinziehen, dann im Prompt beschreiben, was daraus werden soll („mach daraus ein
   Aquarell“, „dieselbe Person am Strand“). Die Referenz wird auf höchstens 1 MP verkleinert;

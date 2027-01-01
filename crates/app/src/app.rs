@@ -120,6 +120,9 @@ pub struct App {
     reference: Option<RefSource>,
     /// Bereich des Referenzbild-Abschnitts (für Drag & Drop).
     reference_rect: Option<egui::Rect>,
+    /// Bearbeiten (FLUX.2): Ausgabe hat die Größe des Referenzbilds, der Prompt ist eine
+    /// Änderungsanweisung.
+    edit_mode: bool,
     /// Fenster „Modelle herunterladen“.
     show_downloads: bool,
     /// Im Download-Fenster angehakte Modelle.
@@ -215,6 +218,7 @@ impl App {
             translation: Translation::default(),
             reference: None,
             reference_rect: None,
+            edit_mode: false,
             cfg,
             cfg_path,
         }
@@ -563,6 +567,48 @@ impl App {
         }
     }
 
+    /// Ist gerade „Bearbeiten“ aktiv (FLUX.2 mit Referenzbild)?
+    fn editing(&self) -> bool {
+        self.edit_mode && self.reference.is_some() && self.cfg.last_params.model.is_flux2()
+    }
+
+    /// Ausgabegröße = Größe, mit der FLUX.2 das Referenzbild sieht: dann liegen Bild- und
+    /// Referenz-Tokens deckungsgleich, und Unverändertes bleibt am besten erhalten.
+    fn apply_edit_size(&mut self) {
+        let Some(r) = &self.reference else { return };
+        let (w, h) = r.image.dimensions();
+        let (w, h) = edit_size(w, h);
+        let p = self.params();
+        (p.width, p.height) = (w, h);
+    }
+
+    /// „✏ Bearbeiten“ am Galeriebild: FLUX.2 wählen (falls nötig), Bild als Referenz,
+    /// Ausgabe in Bildgröße, zurück zum Prompt.
+    fn start_edit(&mut self, ctx: &egui::Context, i: usize) {
+        let Some(it) = self.gallery.get(i) else {
+            return;
+        };
+        let (name, img) = (format!("Galeriebild (Seed {})", it.seed), it.image.clone());
+        if !self.cfg.last_params.model.is_flux2() {
+            // Bevorzugt das Modell, mit dem das Bild entstand, sonst Klein (schnell).
+            let to = if it.params.model.is_flux2() {
+                it.params.model
+            } else {
+                ModelKind::Flux2Klein
+            };
+            self.cfg.switch_model(to);
+            self.log
+                .push(format!("Zum Bearbeiten auf {} umgeschaltet", to.label()));
+        }
+        self.set_reference(ctx, name, img);
+        if self.reference.is_none() {
+            return;
+        }
+        self.edit_mode = true;
+        self.apply_edit_size();
+        self.cfg.ui.tab = SideTab::Prompt;
+    }
+
     /// Abschnitt „Referenzbild“ im Prompt-Tab (nur FLUX.2).
     fn ui_reference(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -597,7 +643,8 @@ impl App {
                     }
                 }
                 if self.reference.is_some() {
-                    if ui
+                    if !self.edit_mode
+                        && ui
                         .button("▭ Seitenverhältnis")
                         .on_hover_text(help::REFERENCE_ASPECT)
                         .clicked()
@@ -614,9 +661,18 @@ impl App {
                     }
                     if ui.button("✖ Entfernen").on_hover_text("Ohne Referenzbild rechnen").clicked() {
                         self.reference = None;
+                        self.edit_mode = false;
                     }
                 }
             });
+            if self.reference.is_some() {
+                let was = self.edit_mode;
+                ui.checkbox(&mut self.edit_mode, "✏ Bearbeiten – Bild ändern, Rest bleibt")
+                    .on_hover_text(help::EDIT_MODE);
+                if self.edit_mode && !was {
+                    self.apply_edit_size();
+                }
+            }
             match &self.reference {
                 Some(r) => {
                     let size = r.tex.size_vec2();
@@ -1246,10 +1302,17 @@ impl App {
     fn ui_tab_prompt(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Prompt").strong())
             .on_hover_text(help::PROMPT);
+        let editing = self.editing();
         ui.add(
             egui::TextEdit::multiline(&mut self.cfg.last_params.prompt)
                 .desired_rows(8)
-                .desired_width(f32::INFINITY),
+                .desired_width(f32::INFINITY)
+                .hint_text(if editing {
+                    "Was soll sich ändern? z. B. „Sonnenuntergang statt Mittag“, \
+                     „sie trägt eine rote Jacke“, „entferne das Auto links“"
+                } else {
+                    ""
+                }),
         );
         if self.token_cache.0 != self.cfg.last_params.prompt {
             let clean = prompt::parse(&self.cfg.last_params.prompt).text;
@@ -1306,7 +1369,22 @@ impl App {
             ui.separator();
         }
 
-        self.ui_size(ui);
+        if self.editing() {
+            // Größe folgt dem Bild, solange bearbeitet wird.
+            self.apply_edit_size();
+            let p = &self.cfg.last_params;
+            ui.label(RichText::new("Größe").strong());
+            ui.label(
+                RichText::new(format!(
+                    "{}×{} wie das Bild (Bearbeiten) – zum Ändern „Bearbeiten“ ausschalten",
+                    p.width, p.height
+                ))
+                .small()
+                .weak(),
+            );
+        } else {
+            self.ui_size(ui);
+        }
         ui.separator();
 
         let p = &mut self.cfg.last_params;
@@ -1636,7 +1714,15 @@ impl App {
             {
                 let mut apply = None;
                 let mut save = false;
+                let mut edit = false;
                 ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("✏ Bearbeiten").strong())
+                        .on_hover_text(help::EDIT_BUTTON)
+                        .clicked()
+                    {
+                        edit = true;
+                    }
                     if ui.button("Parameter übernehmen").clicked() {
                         apply = Some(item_params.clone());
                     }
@@ -1664,6 +1750,10 @@ impl App {
                 }
                 if save {
                     self.save_selected();
+                }
+                if edit {
+                    let ctx = ui.ctx().clone();
+                    self.start_edit(&ctx, i);
                 }
                 if let Some(item) = self.selected.and_then(|i| self.gallery.get(i)) {
                     egui::ScrollArea::vertical()
@@ -2977,6 +3067,19 @@ fn thumb_texture(ctx: &egui::Context, id: &str, image: &RgbImage) -> TextureHand
     ctx.load_texture(id, ci, TextureOptions::LINEAR)
 }
 
+/// Ausgabegröße beim Bearbeiten: die Größe, mit der FLUX.2 die Referenz sieht, notfalls
+/// in die Grenzen der Regler gebracht (gleiches Verhältnis).
+fn edit_size(w: u32, h: u32) -> (u32, u32) {
+    let (w, h) = ref_used_size(w, h);
+    aspect::fit_ratio(
+        w,
+        h,
+        w as f64 * h as f64,
+        limits::SIZE_MIN,
+        limits::SIZE_MAX,
+    )
+}
+
 /// Größe, mit der FLUX.2 das Referenzbild sieht (wie `flux2::prepare_ref_image`: höchstens
 /// 1 MP, auf Vielfache von 16 beschnitten).
 fn ref_used_size(w: u32, h: u32) -> (u32, u32) {
@@ -3035,5 +3138,17 @@ mod tests {
             .dimensions();
             assert_eq!(ref_used_size(w, h), got, "{w}×{h}");
         }
+    }
+
+    #[test]
+    fn edit_size_follows_reference() {
+        assert_eq!(edit_size(896, 1152), (896, 1152));
+        assert_eq!(edit_size(1000, 700), (992, 688));
+        let (w, h) = edit_size(4000, 3000);
+        assert!(w as u64 * h as u64 <= fluxforge_engine::flux2::REF_MAX_PIXELS);
+        assert_eq!((w, h), ref_used_size(4000, 3000));
+        // Zu klein für die Regler: gemeinsam auf mindestens 256 px hochskaliert.
+        let (w, h) = edit_size(128, 96);
+        assert!(w >= 256 && h >= 256, "{w}×{h}");
     }
 }
