@@ -659,3 +659,96 @@ fn hidden_taps_match_hidden_and_ignore_padding() {
     assert_eq!(tp.dims(), &[1, 8, 64]);
     assert!(max_diff(&tp.narrow(1, 0, 5).unwrap(), &taps) < 1e-5);
 }
+
+/// Übersetzen: Text-Encoder mit allen Schichten + nachgerüstetem Kopf erzeugt gierig
+/// dieselben Tokens wie candles Qwen3 (ganzer Vorwärtslauf je Schritt), und
+/// `hidden_upto` entspricht einem Encoder mit weniger Schichten.
+#[test]
+fn encoder_with_head_generates_like_candle_qwen3() {
+    use candle_transformers::models::qwen3 as q3;
+    let w: HashMap<String, Tensor> = tiny_weights(3)
+        .into_iter()
+        .filter_map(|(k, v)| {
+            k.strip_prefix("model.language_model.")
+                .map(|r| (format!("model.{r}"), v))
+        })
+        .collect();
+    let tc = model::TextConfig {
+        hidden_size: 32,
+        intermediate_size: 48,
+        num_hidden_layers: 3,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 16,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10000.0,
+        vocab_size: 64,
+        tie_word_embeddings: true,
+        rope_scaling: None,
+    };
+    let opts = LoadOpts {
+        dtype: DType::F32,
+        quant: None,
+    };
+    let dev = Device::Cpu;
+    let mut enc =
+        model::Text::load_encoder(&w, &tc, "model.", 3, opts).unwrap_or_else(|e| panic!("{e:#}"));
+    enc.norms_to(&dev).unwrap();
+    let ids = [1u32, 5, 9, 3, 7, 2];
+
+    let two = model::Text::load_encoder(&w, &tc, "model.", 2, opts).unwrap();
+    let mut two = two;
+    two.norms_to(&dev).unwrap();
+    let x = enc.embed(&ids, &dev).unwrap();
+    let d = max_diff(
+        &enc.hidden_upto(x.clone(), 2).unwrap(),
+        &two.hidden(x).unwrap(),
+    );
+    assert!(d < 1e-6, "hidden_upto weicht ab: {d}");
+
+    enc.ensure_head(None).unwrap();
+    let got = crate::translate::generate_ids(&mut enc, &ids, 6, &dev, DType::F32, &mut |_| true)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+
+    let cfg = q3::Config {
+        vocab_size: 64,
+        hidden_size: 32,
+        intermediate_size: 48,
+        num_hidden_layers: 3,
+        num_attention_heads: 4,
+        head_dim: 16,
+        attention_bias: false,
+        num_key_value_heads: 2,
+        max_position_embeddings: 128,
+        sliding_window: None,
+        max_window_layers: 3,
+        tie_word_embeddings: true,
+        rope_theta: 10000.0,
+        rms_norm_eps: 1e-6,
+        use_sliding_window: false,
+        hidden_act: candle_nn::Activation::Silu,
+    };
+    let vb = candle_nn::VarBuilder::from_tensors(w, DType::F32, &dev);
+    let mut cm = q3::ModelForCausalLM::new(&cfg, vb).unwrap_or_else(|e| panic!("{e}"));
+    let mut seq = ids.to_vec();
+    let mut want = Vec::new();
+    for _ in 0..6 {
+        cm.clear_kv_cache();
+        let input = Tensor::new(seq.as_slice(), &dev)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        let logits = cm.forward(&input, 0).unwrap();
+        let l: Vec<f32> = logits.flatten_all().unwrap().to_vec1().unwrap();
+        let tok = l
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap();
+        want.push(tok);
+        seq.push(tok);
+    }
+    // Stopp-Tokens liegen außerhalb des winzigen Vokabulars: immer volle Länge.
+    assert_eq!(got, want);
+}

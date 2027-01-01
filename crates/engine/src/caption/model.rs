@@ -1028,6 +1028,12 @@ impl Text {
     /// Die Gewichte dürfen im Arbeitsspeicher liegen (werden je Schicht hochkopiert);
     /// die Norm-Gewichte müssen auf dem Gerät von `x` liegen ([`Text::norms_to`]).
     pub fn hidden(&self, x: Tensor) -> Result<Tensor> {
+        self.hidden_upto(x, self.layers.len())
+    }
+
+    /// Wie [`Text::hidden`], aber nur durch die ersten `n` Schichten (Z-Image:
+    /// `hidden_states[-2]`, also alle bis auf die letzte).
+    pub fn hidden_upto(&self, x: Tensor, n: usize) -> Result<Tensor> {
         let (_, t, _) = x.dims3()?;
         let dev = x.device().clone();
         let dt = x.dtype();
@@ -1044,7 +1050,7 @@ impl Text {
         let mask = Tensor::from_vec(m, (t, t), &dev)?.repeat((groups, 1))?;
         let inter = self.cfg.intermediate_size;
         let mut h = x;
-        for l in &self.layers {
+        for l in self.layers.iter().take(n) {
             let y = l.in_norm.forward(&h)?;
             let qkv = l.qkv.forward(&y)?;
             let q = qkv.narrow(2, 0, heads * hd)?.reshape((1, t, heads, hd))?;
@@ -1073,6 +1079,29 @@ impl Text {
         Ok(h)
     }
 
+    /// Zahl der geladenen Schichten.
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Ausgabekopf nachrüsten (Text-Encoder zum Erzeugen von Text, z. B. fürs Übersetzen).
+    /// Qwen3-4B teilt ihn mit der Embedding-Tabelle; er entsteht daraus einmalig im
+    /// Arbeitsspeicher (Q8_0: ≈ 0,4 GB).
+    pub fn ensure_head(&mut self, quant: Option<GgmlDType>) -> Result<()> {
+        if self.lm_head.is_some() {
+            return Ok(());
+        }
+        if !self.cfg.tie_word_embeddings {
+            bail!("Modell ohne Ausgabekopf geladen");
+        }
+        let o = LoadOpts {
+            dtype: self.embed.dtype(),
+            quant,
+        };
+        self.lm_head = Some(Lin::from_tensor(self.embed.clone(), None, o)?);
+        Ok(())
+    }
+
     /// Nur die (kleinen) Norm-Gewichte auf `dev` legen; die Matrizen bleiben, wo sie sind.
     pub fn norms_to(&mut self, dev: &Device) -> Result<()> {
         self.norm.move_to(dev)?;
@@ -1094,7 +1123,7 @@ impl Text {
     }
 
     /// Bytes, die auf der GPU liegen (ohne Embedding-Tabelle und Cache).
-    fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         self.lm_head.as_ref().map(Lin::bytes).unwrap_or(0)
             + self.norm.bytes()
             + self
@@ -1113,7 +1142,8 @@ impl Text {
                 .sum::<usize>()
     }
 
-    fn move_to(&mut self, dev: &Device) -> Result<()> {
+    /// Alle Gewichte außer der Embedding-Tabelle auf `dev` verschieben (leert den Cache).
+    pub fn move_to(&mut self, dev: &Device) -> Result<()> {
         self.drop_cache();
         if let Some(h) = &mut self.lm_head {
             h.move_to(dev)?;

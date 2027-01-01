@@ -16,9 +16,9 @@ use rand::{Rng, SeedableRng};
 use std::path::{Path, PathBuf};
 
 /// Spezial-Tokens des Qwen-Chat-Formats.
-const IM_START: u32 = 151644;
-const IM_END: u32 = 151645;
-const END_OF_TEXT: u32 = 151643;
+pub(crate) const IM_START: u32 = 151644;
+pub(crate) const IM_END: u32 = 151645;
+pub(crate) const END_OF_TEXT: u32 = 151643;
 
 /// Einstellungen für eine Bildbeschreibung.
 #[derive(Debug, Clone)]
@@ -183,6 +183,11 @@ impl Captioner {
             model,
             tokenizer,
         })
+    }
+
+    /// Sprachmodell und Tokenizer (für reine Textaufgaben wie das Übersetzen).
+    pub fn text_parts(&mut self) -> (&mut model::Text, &tokenizers::Tokenizer) {
+        (&mut self.model.text, &self.tokenizer)
     }
 
     fn encode(&self, s: &str) -> Result<Vec<u32>> {

@@ -338,6 +338,12 @@ pub fn caption_ready(paths: &ModelPaths) -> bool {
     CAPTION_FILES.iter().all(|f| file_ok(paths, f))
 }
 
+/// Kann FluxForge Prompts übersetzen? Dafür reicht Qwen3-4B samt Tokenizer (Text-Encoder
+/// von FLUX.2 Klein/Z-Image) oder das Bild-zu-Text-Modell Qwen3-VL.
+pub fn translator_ready(paths: &ModelPaths) -> bool {
+    (Slot::Qwen3.present(paths) && tokenizer_found(paths)) || caption_ready(paths)
+}
+
 /// Fehlende Dateien für `models` plus einzeln gewählte `extra`-Slots
 /// (jede nur einmal, in Katalog-Reihenfolge).
 pub fn missing_with(paths: &ModelPaths, models: &[ModelKind], extra: &[Slot]) -> Vec<ModelFile> {

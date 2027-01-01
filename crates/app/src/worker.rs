@@ -10,6 +10,8 @@ pub enum Command {
     Run(Job),
     /// Bild → Prompt
     Caption(image::RgbImage, fluxforge_core::caption::CaptionSettings),
+    /// Texte ins Englische übersetzen (Ergebnis je Text als `Event::Translation`).
+    Translate(Vec<String>),
     Reconfigure(ModelPaths, PerformanceSettings),
     Unload,
 }
@@ -70,6 +72,17 @@ impl Worker {
                             if let Err(e) = res {
                                 log::error!("{e:#}");
                                 send(Message::Error(format!("Bild zu Text: {e:#}")));
+                            }
+                            send(Message::Idle);
+                        }
+                        Command::Translate(texts) => {
+                            ctl.interrupt
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                            let res =
+                                engine.translate(&texts, &ctl, &mut |ev| send(Message::Engine(ev)));
+                            if let Err(e) = res {
+                                log::error!("{e:#}");
+                                send(Message::Error(format!("Übersetzen: {e:#}")));
                             }
                             send(Message::Idle);
                         }

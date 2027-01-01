@@ -22,6 +22,7 @@ pub mod quantize;
 pub mod sampler;
 pub mod t5stream;
 pub mod text;
+pub mod translate;
 pub mod vae;
 pub mod weights;
 pub mod zimage;
@@ -88,6 +89,12 @@ pub enum Event {
     },
     /// Bild → Prompt: bisheriger Text; `done` beim Endergebnis.
     Caption {
+        text: String,
+        done: bool,
+    },
+    /// Übersetzung von Text Nr. `index` des Auftrags: bisheriger Text; `done` beim Ergebnis.
+    Translation {
+        index: usize,
         text: String,
         done: bool,
     },
@@ -398,15 +405,8 @@ impl Engine {
         }
     }
 
-    /// Bild → Prompt mit Qwen3-VL. FLUX wird dafür so weit wie nötig in den
-    /// Arbeitsspeicher verschoben; der nächste Bildauftrag holt es zurück.
-    pub fn caption(
-        &mut self,
-        img: &RgbImage,
-        settings: &fluxforge_core::caption::CaptionSettings,
-        ctl: &Control,
-        emit: &mut dyn FnMut(Event),
-    ) -> Result<String> {
+    /// Qwen3-VL laden (Arbeitsspeicher), falls noch nicht geschehen.
+    fn ensure_caption(&mut self, emit: &mut dyn FnMut(Event)) -> Result<()> {
         let dir = req_dir(
             &self.paths.caption_model,
             "Bild-zu-Text-Modell (Qwen3-VL-Ordner)",
@@ -435,6 +435,19 @@ impl Engine {
             )));
             self.caption = Some(c);
         }
+        Ok(())
+    }
+
+    /// Bild → Prompt mit Qwen3-VL. FLUX wird dafür so weit wie nötig in den
+    /// Arbeitsspeicher verschoben; der nächste Bildauftrag holt es zurück.
+    pub fn caption(
+        &mut self,
+        img: &RgbImage,
+        settings: &fluxforge_core::caption::CaptionSettings,
+        ctl: &Control,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<String> {
+        self.ensure_caption(emit)?;
         let p = caption::CaptionParams::from(settings);
         let started = Instant::now();
         let mut tries = 0;
@@ -499,6 +512,188 @@ impl Engine {
             done: true,
         });
         Ok(text)
+    }
+
+    /// Prompts ins Englische übersetzen. Bevorzugt ein schon geladenes Modell: Qwen3-VL,
+    /// wenn es im Speicher liegt, sonst Qwen3-4B (Text-Encoder von FLUX.2 Klein/Z-Image),
+    /// sonst Qwen3-VL von der Platte. Leere Texte bleiben leer.
+    pub fn translate(
+        &mut self,
+        prompts: &[String],
+        ctl: &Control,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<Vec<String>> {
+        let started = Instant::now();
+        let qwen3_ok = self
+            .paths
+            .qwen3
+            .as_ref()
+            .filter(|p| p.exists())
+            .is_some_and(|p| self.qwen3_tokenizer(p).is_ok());
+        let caption_ok = self
+            .paths
+            .caption_model
+            .as_ref()
+            .is_some_and(|d| d.is_dir());
+        let use_qwen3 = if self.caption.is_some() || !qwen3_ok {
+            false
+        } else {
+            match self.ensure_qwen3(emit) {
+                Ok(()) => {
+                    let full = self.zenc.as_ref().is_some_and(|(_, e)| e.can_generate());
+                    full || !caption_ok
+                }
+                Err(e) if caption_ok => {
+                    log::warn!("Qwen3-4B zum Übersetzen: {e:#} – nehme Qwen3-VL");
+                    false
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let (out, model) = if use_qwen3 {
+            (self.translate_qwen3(prompts, ctl, emit)?, "Qwen3-4B")
+        } else if caption_ok || self.caption.is_some() {
+            (self.translate_caption(prompts, ctl, emit)?, "Qwen3-VL")
+        } else {
+            anyhow::bail!(
+                "Zum Übersetzen braucht FluxForge Qwen3-4B (Text-Encoder von FLUX.2 Klein \
+                 oder Z-Image) oder Qwen3-VL (Bild → Prompt). Eines davon unter \
+                 „Modelle herunterladen“ holen."
+            );
+        };
+        emit(Event::Status(format!(
+            "Übersetzt mit {model} in {:.1} s{}",
+            started.elapsed().as_secs_f64(),
+            self.vram_note()
+        )));
+        Ok(out)
+    }
+
+    /// Übersetzen mit Qwen3-4B: dieselben Gewichte wie der Text-Encoder, für die Dauer
+    /// der Übersetzung auf der GPU, danach zurück in den Arbeitsspeicher.
+    fn translate_qwen3(
+        &mut self,
+        prompts: &[String],
+        ctl: &Control,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<Vec<String>> {
+        self.ensure_qwen3(emit)?;
+        let dt = self.zdtype();
+        let dev = self.device.clone();
+        {
+            let (_, e) = self.zenc.as_mut().expect("gerade geladen");
+            anyhow::ensure!(
+                e.can_generate(),
+                "Diese Qwen3-4B-Datei enthält nicht alle Schichten und kann nicht übersetzen"
+            );
+            let (text, _) = e.parts();
+            text.ensure_head(Some(candle_core::quantized::GgmlDType::Q8_0))?;
+        }
+        let mut on_gpu = false;
+        if !dev.is_cpu() {
+            let need = {
+                let (_, e) = self.zenc.as_mut().expect("geladen");
+                translate::device_bytes(e.parts().0, 2048, dt)
+            };
+            self.caption_to_ram();
+            self.make_room(need, "die Übersetzung", emit)?;
+            let (_, e) = self.zenc.as_mut().expect("geladen");
+            match e.parts().0.move_to(&dev) {
+                Ok(()) => on_gpu = true,
+                Err(err) => {
+                    // Zu wenig VRAM: im Arbeitsspeicher lassen (langsamer, aber es geht).
+                    log::warn!("Qwen3-4B auf die GPU: {err:#} – rechne aus dem Arbeitsspeicher");
+                    e.restore()?;
+                    gpu::release(&dev);
+                }
+            }
+        }
+        let (_, e) = self.zenc.as_mut().expect("geladen");
+        let res = (|| -> Result<Vec<String>> {
+            let (text, tok) = e.parts();
+            let mut out = Vec::with_capacity(prompts.len());
+            for (index, p) in prompts.iter().enumerate() {
+                if ctl.interrupt.load(Ordering::Relaxed) {
+                    out.push(p.clone());
+                    continue;
+                }
+                let r = translate::translate(text, tok, p, true, &dev, dt, &mut |t| {
+                    emit(Event::Translation {
+                        index,
+                        text: t.to_string(),
+                        done: false,
+                    });
+                    !ctl.interrupt.load(Ordering::Relaxed)
+                })?;
+                emit(Event::Translation {
+                    index,
+                    text: r.clone(),
+                    done: true,
+                });
+                out.push(r);
+            }
+            Ok(out)
+        })();
+        if on_gpu {
+            if let Err(err) = e.restore() {
+                log::warn!("Qwen3-4B zurück in den Arbeitsspeicher: {err:#}");
+                self.zenc = None;
+            }
+            gpu::release(&dev);
+        }
+        res
+    }
+
+    /// Übersetzen mit dem Sprachmodell von Qwen3-VL (bleibt danach auf der GPU wie
+    /// nach einer Bildbeschreibung; der nächste Bildauftrag räumt es weg).
+    fn translate_caption(
+        &mut self,
+        prompts: &[String],
+        ctl: &Control,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<Vec<String>> {
+        self.ensure_caption(emit)?;
+        let dev = self.device.clone();
+        if !dev.is_cpu() {
+            let (need, on_gpu) = {
+                let c = self.caption.as_ref().expect("geladen");
+                let dt = c.model.dtype();
+                (
+                    c.model.weight_bytes() + c.model.text.cache_bytes(2048, dt) + (384 << 20),
+                    !c.model.device().is_cpu(),
+                )
+            };
+            if !on_gpu {
+                self.make_room(need, "die Übersetzung", emit)?;
+                let c = self.caption.as_mut().expect("geladen");
+                c.model.move_to(&dev)?;
+            }
+        }
+        let c = self.caption.as_mut().expect("geladen");
+        let dt = c.model.dtype();
+        let (text, tok) = c.text_parts();
+        let mut out = Vec::with_capacity(prompts.len());
+        for (index, p) in prompts.iter().enumerate() {
+            if ctl.interrupt.load(Ordering::Relaxed) {
+                out.push(p.clone());
+                continue;
+            }
+            let r = translate::translate(text, tok, p, false, &dev, dt, &mut |t| {
+                emit(Event::Translation {
+                    index,
+                    text: t.to_string(),
+                    done: false,
+                });
+                !ctl.interrupt.load(Ordering::Relaxed)
+            })?;
+            emit(Event::Translation {
+                index,
+                text: r.clone(),
+                done: true,
+            });
+            out.push(r);
+        }
+        Ok(out)
     }
 
     /// Mindestens `need` Bytes VRAM frei machen: Text-Encoder von der GPU, dann FLUX

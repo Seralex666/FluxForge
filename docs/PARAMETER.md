@@ -32,6 +32,11 @@ fresh snow at dawn, soft backlight“ statt „fox, snow, dawn, backlight“).
   nach 77 Tokens ab; das ist unkritisch, weil T5 den Großteil trägt.
 * **LoRA-Tags** `<lora:name:0.8>` werden aus dem Prompt entfernt, bevor er an
   die Encoder geht (siehe Abschnitt LoRA).
+* **Sprache**: T5 und CLIP sind fast nur auf Englisch trainiert. Wer auf Deutsch
+  schreibt, klickt „🌐 Auf Englisch übersetzen“: Qwen (Qwen3-4B oder Qwen3-VL)
+  übersetzt Prompt und Negativ-Prompt, LoRA-Tags und Text in Anführungszeichen
+  bleiben unverändert, „↶ Original“ holt den deutschen Text zurück. FLUX.2 Klein
+  und Z-Image lesen mit Qwen3 auch Deutsch direkt.
 
 ## 2. Negativer Prompt
 
