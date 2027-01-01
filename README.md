@@ -30,7 +30,7 @@ aber konzentriert auf das Wesentliche: eine EXE, kein Python, kein Browser.
 ## Fertige Windows-Version
 
 Unter [Releases](https://github.com/Seralex666/FluxForge/releases/latest) liegt nur
-`fluxforge.exe` (gebaut von `.github/workflows/windows.yml`, Tag `v*`; jeder Push baut
+`fluxforge.exe` (gebaut von `.github/workflows/windows.yml`, sobald die Version in `Cargo.toml` neu ist; jeder Push baut
 zusätzlich den Vorab-Stand [„test-build“](https://github.com/Seralex666/FluxForge/releases/tag/test-build)).
 In einen eigenen Ordner legen und starten. Beim ersten Start bietet das Fenster
 „Modelle herunterladen“ oben **CUDA installieren** an: rund 700 MB offizielle
