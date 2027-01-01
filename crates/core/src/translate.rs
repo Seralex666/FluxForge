@@ -82,16 +82,7 @@ fn strip_quotes(t: &str) -> &str {
 fn tidy_lines(s: &str) -> String {
     let lines: Vec<String> = s
         .lines()
-        .map(|l| {
-            let mut l = l.split_whitespace().collect::<Vec<_>>().join(" ");
-            while l.contains(" ,") {
-                l = l.replace(" ,", ",");
-            }
-            while l.contains(",,") {
-                l = l.replace(",,", ",");
-            }
-            l.trim_end().to_string()
-        })
+        .map(|l| tidy_line(l).trim_end().to_string())
         .collect();
     let mut out = lines
         .join("\n")
@@ -99,6 +90,43 @@ fn tidy_lines(s: &str) -> String {
         .to_string();
     while out.contains("\n\n\n") {
         out = out.replace("\n\n\n", "\n\n");
+    }
+    out
+}
+
+/// Eine Zeile glätten: Leerraum zusammenfassen, kein Leerzeichen vor Kommas, keine
+/// doppelten Kommas – aber nur außerhalb von Anführungszeichen. Text in `"…"` (Schrift
+/// im Bild) bleibt Zeichen für Zeichen, wie er ist.
+fn tidy_line(l: &str) -> String {
+    let mut out = String::with_capacity(l.len());
+    let mut quoted = false;
+    let mut pending_space = false;
+    for c in l.chars() {
+        if quoted {
+            out.push(c);
+            if c == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        if c.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if c == ',' {
+            pending_space = false;
+            if out.ends_with(',') {
+                continue;
+            }
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(c);
+        if c == '"' {
+            quoted = true;
+        }
     }
     out
 }
@@ -154,6 +182,16 @@ mod tests {
             "\"a sign that says \"OPEN\"\""
         );
         assert_eq!(clean_output("english prompt:  a  cat"), "a cat");
+    }
+
+    #[test]
+    fn quoted_text_stays_verbatim() {
+        let (t, _) = split_loras("ein Schild  \"A  B,,C\" , Nacht <lora:x>");
+        assert_eq!(t, "ein Schild \"A  B,,C\", Nacht");
+        assert_eq!(
+            clean_output("a sign  that says \"A  B,,C\" ,, at night"),
+            "a sign that says \"A  B,,C\", at night"
+        );
     }
 
     #[test]

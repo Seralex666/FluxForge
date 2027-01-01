@@ -707,8 +707,10 @@ fn encoder_with_head_generates_like_candle_qwen3() {
     assert!(d < 1e-6, "hidden_upto weicht ab: {d}");
 
     enc.ensure_head(None).unwrap();
-    let got = crate::translate::generate_ids(&mut enc, &ids, 6, &dev, DType::F32, &mut |_| true)
-        .unwrap_or_else(|e| panic!("{e:#}"));
+    let (got, finished) =
+        crate::translate::generate_ids(&mut enc, &ids, 6, &dev, DType::F32, &mut |_| true)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(finished);
 
     let cfg = q3::Config {
         vocab_size: 64,
@@ -751,4 +753,10 @@ fn encoder_with_head_generates_like_candle_qwen3() {
     }
     // Stopp-Tokens liegen außerhalb des winzigen Vokabulars: immer volle Länge.
     assert_eq!(got, want);
+    // Abbruch nach zwei Tokens: gemeldet, nicht als fertig.
+    let (part, finished) =
+        crate::translate::generate_ids(&mut enc, &ids, 6, &dev, DType::F32, &mut |o| o.len() < 2)
+            .unwrap();
+    assert!(!finished);
+    assert_eq!(part, want[..2]);
 }

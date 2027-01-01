@@ -561,6 +561,12 @@ impl Engine {
                  „Modelle herunterladen“ holen."
             );
         };
+        if ctl.interrupt.load(Ordering::Relaxed) {
+            emit(Event::Status(
+                "Übersetzung abgebrochen, Texte unverändert".into(),
+            ));
+            return Ok(out);
+        }
         emit(Event::Status(format!(
             "Übersetzt mit {model} in {:.1} s{}",
             started.elapsed().as_secs_f64(),
@@ -625,6 +631,11 @@ impl Engine {
                     });
                     !ctl.interrupt.load(Ordering::Relaxed)
                 })?;
+                let Some(r) = r else {
+                    // Abgebrochen: dieser und alle weiteren Texte bleiben, wie sie waren.
+                    out.extend(prompts[index..].iter().cloned());
+                    break;
+                };
                 emit(Event::Translation {
                     index,
                     text: r.clone(),
@@ -663,8 +674,19 @@ impl Engine {
                     !c.model.device().is_cpu(),
                 )
             };
+            // Cache und Aktivierungen brauchen auch dann Platz, wenn die Gewichte schon
+            // auf der GPU liegen.
+            let weights = self
+                .caption
+                .as_ref()
+                .map(|c| c.model.weight_bytes())
+                .unwrap_or(0);
+            self.make_room(
+                need - if on_gpu { weights } else { 0 },
+                "die Übersetzung",
+                emit,
+            )?;
             if !on_gpu {
-                self.make_room(need, "die Übersetzung", emit)?;
                 let c = self.caption.as_mut().expect("geladen");
                 c.model.move_to(&dev)?;
             }
@@ -686,6 +708,11 @@ impl Engine {
                 });
                 !ctl.interrupt.load(Ordering::Relaxed)
             })?;
+            let Some(r) = r else {
+                // Abgebrochen: dieser und alle weiteren Texte bleiben, wie sie waren.
+                out.extend(prompts[index..].iter().cloned());
+                break;
+            };
             emit(Event::Translation {
                 index,
                 text: r.clone(),

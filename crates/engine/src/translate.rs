@@ -42,6 +42,7 @@ pub fn chat_ids(tok: &tokenizers::Tokenizer, prompt: &str, no_think: bool) -> Re
 
 /// Token für Token erzeugen (gierig), bis `<|im_end|>`, `<|endoftext|>` oder `max_new`.
 /// `on_token` bekommt die bisher erzeugten Tokens und darf mit `false` abbrechen.
+/// Liefert die Tokens und ob das Modell fertig wurde (`false` = abgebrochen).
 /// Die Gewichte müssen auf `dev` liegen (oder im Arbeitsspeicher, dann langsam).
 pub fn generate_ids(
     text: &mut Text,
@@ -50,10 +51,10 @@ pub fn generate_ids(
     dev: &Device,
     dt: DType,
     on_token: &mut dyn FnMut(&[u32]) -> bool,
-) -> Result<Vec<u32>> {
+) -> Result<(Vec<u32>, bool)> {
     anyhow::ensure!(!ids.is_empty(), "leerer Prompt");
     text.reset(ids.len() + max_new + 1, dev, dt)?;
-    let result = (|| -> Result<Vec<u32>> {
+    let result = (|| -> Result<(Vec<u32>, bool)> {
         let pos: Vec<Pos3> = (0..ids.len() as u32).map(|i| [i; 3]).collect();
         let x = text.embed(ids, dev)?.to_dtype(dt)?;
         let mut logits = text.forward(x, &pos, None)?;
@@ -71,12 +72,12 @@ pub fn generate_ids(
             }
             out.push(tok);
             if !on_token(&out) {
-                break;
+                return Ok((out, false));
             }
             let e = text.embed(&[tok], dev)?.to_dtype(dt)?;
             logits = text.forward(e, &[[next; 3]], None)?;
         }
-        Ok(out)
+        Ok((out, true))
     })();
     text.drop_cache();
     result
@@ -84,7 +85,8 @@ pub fn generate_ids(
 
 /// Einen Prompt übersetzen. `on_text` bekommt alle paar Tokens den bisherigen
 /// (noch nicht aufgeräumten) Text und darf mit `false` abbrechen. LoRA-Tags werden
-/// vorher herausgelöst und danach unverändert angehängt.
+/// vorher herausgelöst und danach unverändert angehängt. `None` = abgebrochen (der
+/// halbe Text wird nicht als Ergebnis geliefert).
 #[allow(clippy::too_many_arguments)]
 pub fn translate(
     text: &mut Text,
@@ -94,11 +96,11 @@ pub fn translate(
     dev: &Device,
     dt: DType,
     on_text: &mut dyn FnMut(&str) -> bool,
-) -> Result<String> {
+) -> Result<Option<String>> {
     use fluxforge_core::translate as t;
     let (body, tags) = t::split_loras(prompt);
     if body.trim().is_empty() {
-        return Ok(t::join_loras("", &tags));
+        return Ok(Some(t::join_loras("", &tags)));
     }
     let ids = chat_ids(tok, &body, no_think)?;
     let input = tok
@@ -109,17 +111,21 @@ pub fn translate(
         tok.decode(ids, true)
             .map_err(|e| anyhow::anyhow!("Tokenizer: {e}"))
     };
-    let out = generate_ids(text, &ids, t::max_new_tokens(input), dev, dt, &mut |out| {
-        if out.len() % 4 != 0 {
-            return true;
-        }
-        match decode(out) {
-            Ok(s) => on_text(&t::clean_output(&s)),
-            Err(_) => true,
-        }
-    })?;
+    let (out, finished) =
+        generate_ids(text, &ids, t::max_new_tokens(input), dev, dt, &mut |out| {
+            if out.len() % 4 != 0 {
+                return true;
+            }
+            match decode(out) {
+                Ok(s) => on_text(&t::clean_output(&s)),
+                Err(_) => true,
+            }
+        })?;
+    if !finished {
+        return Ok(None);
+    }
     let english = t::clean_output(&decode(&out)?);
-    Ok(t::join_loras(&english, &tags))
+    Ok(Some(t::join_loras(&english, &tags)))
 }
 
 /// Bedarf auf dem Rechengerät für `text` mit bis zu `tokens` Positionen.
