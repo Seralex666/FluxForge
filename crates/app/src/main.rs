@@ -4,6 +4,8 @@
 
 mod app;
 mod cuda_setup;
+#[cfg(embed_cudart)]
+mod cudart_hook;
 mod download;
 mod help;
 mod worker;

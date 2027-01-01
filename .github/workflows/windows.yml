@@ -68,11 +68,10 @@ jobs:
           Write-Host $dump
           # Normale Importe stehen vor dem Abschnitt „delay load dependencies“.
           $normal = ($dump -split "delay load dependencies")[0]
-          foreach ($dll in "nvcuda.dll", "cublas64_12.dll", "curand64_10.dll", "nvrtc64_120_0.dll") {
+          foreach ($dll in "nvcuda.dll", "cudart64_12.dll", "cublas64_12.dll", "curand64_10.dll", "nvrtc64_120_0.dll") {
             if ($normal -match [regex]::Escape($dll)) { throw "$dll wird nicht verzögert geladen" }
           }
           if ($normal -match "VCRUNTIME140") { Write-Warning "EXE braucht die Visual-C++-Laufzeit" }
-          if ($dump -match "cudart64_12.dll") { throw "cudart64_12.dll wird noch gebraucht (soll statisch sein)" }
           # Start ohne CUDA im Suchpfad: die EXE muss bis main kommen.
           $dir = Join-Path $env:RUNNER_TEMP "ohne-cuda"
           New-Item -ItemType Directory -Force $dir | Out-Null
