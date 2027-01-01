@@ -566,10 +566,12 @@ impl App {
                     {
                         if let Some(r) = &self.reference {
                             let (rw, rh) = r.image.dimensions();
-                            let mp = self.megapixels;
+                            // Pixelzahl der aktuellen Ausgabe behalten (nicht die MP-Stufe:
+                            // die folgt den Schiebereglern nicht).
                             let p = self.params();
+                            let px = p.width as f64 * p.height as f64;
                             (p.width, p.height) =
-                                aspect::rescale(rw, rh, mp, limits::SIZE_MIN, limits::SIZE_MAX);
+                                aspect::fit_ratio(rw, rh, px, limits::SIZE_MIN, limits::SIZE_MAX);
                         }
                     }
                     if ui.button("✖ Entfernen").on_hover_text("Ohne Referenzbild rechnen").clicked() {

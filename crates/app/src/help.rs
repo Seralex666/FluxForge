@@ -102,7 +102,8 @@ Du kannst ein Bild auch direkt auf diesen Abschnitt ziehen.";
 
 pub const REFERENCE_ASPECT: &str =
     "Breite/Höhe auf das Seitenverhältnis des Referenzbilds setzen\n\
-(Megapixel bleiben). Sinnvoll, wenn das Bild „dasselbe, nur anders“ werden soll.";
+(Pixelzahl bleibt, außer die Seiten stoßen an 256/2048 px). Sinnvoll, wenn das Bild\n\
+„dasselbe, nur anders“ werden soll.";
 
 pub const REFERENCE_SIZE: &str =
     "Größe, mit der FLUX.2 die Referenz sieht: höchstens 1 Megapixel\n\

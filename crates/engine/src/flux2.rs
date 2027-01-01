@@ -800,10 +800,15 @@ impl Vae {
             candle_core::bail!("FLUX.2-VAE ohne Enkoder (encoder.* fehlt in der Datei)");
         };
         let moments = quant.forward(&enc.forward(img)?)?;
+        self.moments_to_ref(&moments)
+    }
+
+    /// Ausgabe von Enkoder + quant_conv (B, 64, H/8, W/8) → Referenz-Tokens: erste 32 Kanäle
+    /// (Mittelwert), "c (i pi) (j pj) -> (c pi pj) i j", BatchNorm, "c h w -> (h w) c".
+    fn moments_to_ref(&self, moments: &Tensor) -> Result<RefLatent> {
         let mean = moments
             .narrow(1, 0, LATENT_CHANNELS)?
             .to_dtype(DType::F32)?;
-        drop(moments);
         let dev = mean.device();
         let z = to_128(&mean)?
             .broadcast_sub(&self.bn_mean.to_device(dev)?)?
@@ -1023,6 +1028,51 @@ mod tests {
         // Die Referenz wirkt wirklich (sonst wäre die Prüfung oben wertlos).
         let diff = (&want_ref - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert!(diff > 1e-3, "Referenz ohne Wirkung ({diff})");
+        Ok(())
+    }
+
+    /// Mittelwert-Auswahl, Patch-Reihenfolge und BatchNorm der Referenz-Tokens, Wert für
+    /// Wert gegen eine unabhängige Rechnung (Indizes wie in BFL `AutoEncoder.encode`).
+    #[test]
+    fn ref_tokens_from_moments() -> anyhow::Result<()> {
+        let dev = Device::Cpu;
+        let (lh, lw) = (4usize, 6usize); // Latent 1/8 → Raster 2×3
+        let vm = candle_nn::VarMap::new();
+        let mut vae = Vae::new(
+            candle_nn::VarBuilder::from_varmap(&vm, DType::F32, &dev),
+            &|_| false,
+        )?;
+        let bn_mean: Vec<f32> = (0..128).map(|i| (i as f32 * 0.37).sin()).collect();
+        let bn_std: Vec<f32> = (0..128).map(|i| 0.5 + (i % 7) as f32 * 0.25).collect();
+        vae.bn_mean = Tensor::from_vec(bn_mean.clone(), (1, 128, 1, 1), &dev)?;
+        vae.bn_std = Tensor::from_vec(bn_std.clone(), (1, 128, 1, 1), &dev)?;
+        let m: Vec<f32> = (0..64 * lh * lw)
+            .map(|i| (i as f32 * 0.013).cos() * 3.0)
+            .collect();
+        let moments = Tensor::from_vec(m.clone(), (1, 64, lh, lw), &dev)?;
+        let r = vae.moments_to_ref(&moments)?;
+        assert_eq!((r.hp, r.wp), (2, 3));
+        assert_eq!(r.tokens.dims(), &[1, 6, 128]);
+        let got = r.tokens.flatten_all()?.to_vec1::<f32>()?;
+        for i in 0..2 {
+            for j in 0..3 {
+                for c in 0..32 {
+                    for pi in 0..2 {
+                        for pj in 0..2 {
+                            let ch = c * 4 + pi * 2 + pj;
+                            let raw = m[(c * lh + 2 * i + pi) * lw + 2 * j + pj];
+                            let want = (raw - bn_mean[ch]) / bn_std[ch];
+                            let tok = i * 3 + j;
+                            let g = got[tok * 128 + ch];
+                            assert!(
+                                (g - want).abs() < 1e-5,
+                                "Token {tok}, Kanal {ch}: {g} ≠ {want}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
