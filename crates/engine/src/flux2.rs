@@ -33,6 +33,20 @@ pub const MAX_TEXT_TOKENS: usize = 512;
 /// (`hidden_states[k]`, k = Anzahl durchlaufener Schichten).
 pub const TEXT_TAPS: [usize; 3] = [9, 18, 27];
 
+/// Abstand der Zeit-Koordinate zwischen Referenzbildern (BFL `encode_image_refs`: 10, 20, …).
+const REF_T_SCALE: u32 = 10;
+/// Höchstzahl Referenzbilder (BFL-Doku: Klein bis zu 4).
+pub const MAX_REFS: usize = 4;
+
+/// Ein kodiertes Referenzbild: Tokens (1, hp·wp, 128) im normierten Raum, Raster hp × wp
+/// (1/16 der Pixelgröße).
+#[derive(Debug, Clone)]
+pub struct RefLatent {
+    pub tokens: Tensor,
+    pub hp: usize,
+    pub wp: usize,
+}
+
 /// Probe-Tensor zum Erkennen eines FLUX.2-Transformers.
 pub const PROBE: &str = "double_stream_modulation_img.lin.weight";
 
@@ -471,6 +485,19 @@ impl Flux2 {
     /// Ein Modellaufruf. `x`: Latent (B, 32, H/8, W/8) im normierten Raum, `t`: σ (B,),
     /// `ctx`: Text-Features (B, L, 7680). Liefert die Geschwindigkeit (B, 32, H/8, W/8), f32.
     pub fn forward(&self, x: &Tensor, t: &Tensor, ctx: &Tensor) -> Result<Tensor> {
+        self.forward_refs(x, t, ctx, &[])
+    }
+
+    /// Wie [`forward`](Self::forward), dazu Referenzbilder (BFL `encode_image_refs`):
+    /// ihre Tokens hängen hinter den Bild-Tokens, Positionen (10·(i+1), Zeile, Spalte, 0).
+    /// Sie laufen durch alle Blöcke mit (gleiches σ), zurück kommt nur das eigentliche Bild.
+    pub fn forward_refs(
+        &self,
+        x: &Tensor,
+        t: &Tensor,
+        ctx: &Tensor,
+        refs: &[RefLatent],
+    ) -> Result<Tensor> {
         let dt = self.dtype;
         let (b, c, h, w) = x.dims4()?;
         if c * PATCH * PATCH != self.cfg.in_channels || h % PATCH != 0 || w % PATCH != 0 {
@@ -494,18 +521,37 @@ impl Flux2 {
         let mt = mods(&self.mod_txt, &vec, 2)?;
         let ms = mods(&self.mod_single, &vec, 1)?.remove(0);
 
-        let mut img = self.img_in.forward(&tokens)?;
-        let mut txt = self.txt_in.forward(&ctx.to_dtype(dt)?.contiguous()?)?;
-
         let txt_pos: Vec<[u32; 4]> = (0..n_txt as u32).map(|i| [0, 0, 0, i]).collect();
-        let mut img_pos = Vec::with_capacity(hp * wp);
-        for r in 0..hp as u32 {
-            for col in 0..wp as u32 {
-                img_pos.push([0, r, col, 0]);
-            }
-        }
         let mut pos = txt_pos;
-        pos.extend(img_pos);
+        let grid = |pos: &mut Vec<[u32; 4]>, t: u32, hp: usize, wp: usize| {
+            for r in 0..hp as u32 {
+                for col in 0..wp as u32 {
+                    pos.push([t, r, col, 0]);
+                }
+            }
+        };
+        grid(&mut pos, 0, hp, wp);
+        let tokens = if refs.is_empty() {
+            tokens
+        } else {
+            let mut all = vec![tokens];
+            for (i, r) in refs.iter().enumerate() {
+                let rt = r.tokens.to_dtype(dt)?;
+                let rt = if rt.dim(0)? == b {
+                    rt
+                } else {
+                    rt.repeat((b, 1, 1))?
+                };
+                all.push(rt);
+                grid(&mut pos, REF_T_SCALE * (i as u32 + 1), r.hp, r.wp);
+            }
+            Tensor::cat(&all, 1)?
+        };
+        let n_img = hp * wp;
+
+        let mut img = self.img_in.forward(&tokens)?;
+        drop(tokens);
+        let mut txt = self.txt_in.forward(&ctx.to_dtype(dt)?.contiguous()?)?;
         let rope = self.rope(&pos)?;
 
         for blk in &self.double {
@@ -515,7 +561,7 @@ impl Flux2 {
         for blk in &self.single {
             u = blk.forward(&u, &ms, &rope)?;
         }
-        let img = u.narrow(1, n_txt, hp * wp)?;
+        let img = u.narrow(1, n_txt, n_img)?;
 
         let fm = self.final_ada.forward(&vec.silu()?)?.chunk(2, D::Minus1)?;
         let (shift, scale) = (fm[0].unsqueeze(1)?, (fm[1].unsqueeze(1)? + 1.0)?);
@@ -677,13 +723,17 @@ fn from_128(x: &Tensor) -> Result<Tensor> {
         .reshape((b, c, hp * 2, wp * 2))
 }
 
-/// FLUX.2-VAE: nur der Dekoder (BatchNorm-Statistik, post_quant_conv, Decoder wie FLUX.1
-/// mit 32 Latent-Kanälen).
+/// FLUX.2-VAE: Dekoder (BatchNorm-Statistik, post_quant_conv, Decoder wie FLUX.1 mit
+/// 32 Latent-Kanälen) und – falls in der Datei – der Enkoder für Referenzbilder.
 pub struct Vae {
     bn_mean: Tensor,
     bn_std: Tensor,
     post_quant: candle_nn::Conv2d,
     decoder: candle_transformers::models::flux::autoencoder::Decoder,
+    encoder: Option<(
+        candle_transformers::models::flux::autoencoder::Encoder,
+        candle_nn::Conv2d,
+    )>,
 }
 
 const BN_EPS: f64 = 1e-4;
@@ -710,12 +760,57 @@ impl Vae {
         let post_quant =
             candle_nn::conv2d(LATENT_CHANNELS, LATENT_CHANNELS, 1, Default::default(), pq)?;
         let decoder = Decoder::new(&cfg, vb.pp("decoder"))?;
+        // Enkoder: BFL legt quant_conv unter `encoder.` ab, diffusers auf oberster Ebene.
+        let encoder = if has("encoder.conv_in.weight") {
+            let q = if has("encoder.quant_conv.weight") {
+                vb.pp("encoder.quant_conv")
+            } else {
+                vb.pp("quant_conv")
+            };
+            let z2 = 2 * LATENT_CHANNELS;
+            Some((
+                candle_transformers::models::flux::autoencoder::Encoder::new(
+                    &cfg,
+                    vb.pp("encoder"),
+                )?,
+                candle_nn::conv2d(z2, z2, 1, Default::default(), q)?,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             bn_mean: mean.reshape((1, 128, 1, 1))?,
             bn_std: std.reshape((1, 128, 1, 1))?,
             post_quant,
             decoder,
+            encoder,
         })
+    }
+
+    /// Enthält die Datei den Enkoder (nötig für Referenzbilder)?
+    pub fn has_encoder(&self) -> bool {
+        self.encoder.is_some()
+    }
+
+    /// Bild (1, 3, H, W) in [−1, 1] (H, W Vielfache von 16, dtype/Gerät der VAE) →
+    /// Referenz-Tokens im normierten Raum (BFL `AutoEncoder.encode`: Mittelwert der
+    /// Verteilung, 2×2-Patches, BatchNorm-Statistik), f32.
+    pub fn encode_ref(&self, img: &Tensor) -> Result<RefLatent> {
+        let Some((enc, quant)) = &self.encoder else {
+            candle_core::bail!("FLUX.2-VAE ohne Enkoder (encoder.* fehlt in der Datei)");
+        };
+        let moments = quant.forward(&enc.forward(img)?)?;
+        let mean = moments
+            .narrow(1, 0, LATENT_CHANNELS)?
+            .to_dtype(DType::F32)?;
+        drop(moments);
+        let dev = mean.device();
+        let z = to_128(&mean)?
+            .broadcast_sub(&self.bn_mean.to_device(dev)?)?
+            .broadcast_div(&self.bn_std.to_device(dev)?)?;
+        let (b, c, hp, wp) = z.dims4()?;
+        let tokens = z.reshape((b, c, hp * wp))?.transpose(1, 2)?.contiguous()?;
+        Ok(RefLatent { tokens, hp, wp })
     }
 
     /// Normiertes Latent (B, 32, h, w) → rohes Latent (B, 32, h, w) in `dt` – davor
@@ -733,6 +828,59 @@ impl Vae {
     pub fn decode_raw(&self, z: &Tensor) -> Result<Tensor> {
         self.decoder.forward(&self.post_quant.forward(z)?)
     }
+}
+
+/// Obergrenze für die Pixelzahl eines Referenzbilds (diffusers `Flux2KleinPipeline`: 1024²;
+/// die BFL-Referenz erlaubt bei einem Bild bis 2024², das sprengt aber 12-GB-Karten).
+pub const REF_MAX_PIXELS: u64 = 1024 * 1024;
+
+/// Referenzbild vorbereiten wie BFL `default_prep`: höchstens `max_pixels` (Lanczos),
+/// dann mittig auf Vielfache von 16 beschnitten. Fehler bei Seiten unter 64 px oder
+/// einem Seitenverhältnis über 8:1.
+pub fn prepare_ref_image(
+    img: &image::RgbImage,
+    max_pixels: u64,
+) -> anyhow::Result<image::RgbImage> {
+    let (w, h) = img.dimensions();
+    anyhow::ensure!(
+        w >= 64 && h >= 64,
+        "Referenzbild zu klein ({w}×{h}, mindestens 64 px je Seite)"
+    );
+    anyhow::ensure!(
+        w <= 8 * h && h <= 8 * w,
+        "Referenzbild zu schmal ({w}×{h}, höchstens 8:1)"
+    );
+    let px = w as u64 * h as u64;
+    let scaled = if px > max_pixels {
+        let s = (max_pixels as f64 / px as f64).sqrt();
+        let (nw, nh) = (
+            ((w as f64 * s) as u32).max(16),
+            ((h as f64 * s) as u32).max(16),
+        );
+        image::imageops::resize(img, nw, nh, image::imageops::FilterType::Lanczos3)
+    } else {
+        img.clone()
+    };
+    let (w, h) = scaled.dimensions();
+    let (cw, ch) = (w / 16 * 16, h / 16 * 16);
+    if (cw, ch) == (w, h) {
+        return Ok(scaled);
+    }
+    Ok(image::imageops::crop_imm(&scaled, (w - cw) / 2, (h - ch) / 2, cw, ch).to_image())
+}
+
+/// RGB-Bild → Tensor (1, 3, H, W) in [−1, 1], f32 auf der CPU.
+pub fn image_to_tensor(img: &image::RgbImage) -> Result<Tensor> {
+    let (w, h) = img.dimensions();
+    Tensor::from_vec(
+        img.as_raw().clone(),
+        (h as usize, w as usize, 3),
+        &Device::Cpu,
+    )?
+    .permute((2, 0, 1))?
+    .to_dtype(DType::F32)?
+    .affine(2.0 / 255.0, -1.0)?
+    .unsqueeze(0)
 }
 
 /// Latent → RGB-Näherung für die Vorschau (ComfyUI `latent_formats.Flux2`, 32 Kanäle).
@@ -827,6 +975,7 @@ mod tests {
             take("test.ctx")?,
             take("test.out")?,
         );
+        let (ref128, want_ref) = (take("test.ref")?, take("test.out_ref")?);
         let infos: Vec<(String, Vec<usize>, usize)> = ts
             .iter()
             .map(|(n, t)| (n.clone(), t.dims().to_vec(), 0))
@@ -852,6 +1001,53 @@ mod tests {
             err <= 1e-3 * scale.max(1.0),
             "Abweichung {err} (Skala {scale})"
         );
+
+        // Mit Referenzbild: Tokens (1, 4, 128) aus (1, 128, 2, 2), Positionen (10, h, w, 0).
+        let (_, c, hp, wp) = ref128.dims4()?;
+        let r = RefLatent {
+            tokens: ref128
+                .reshape((1, c, hp * wp))?
+                .transpose(1, 2)?
+                .contiguous()?,
+            hp,
+            wp,
+        };
+        let got = m.forward_refs(&x, &t, &ctx, &[r])?;
+        assert_eq!(got.dims(), want_ref.dims());
+        let err = (&got - &want_ref)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        let scale = want_ref.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            err <= 1e-3 * scale.max(1.0),
+            "mit Referenz: Abweichung {err} (Skala {scale})"
+        );
+        // Die Referenz wirkt wirklich (sonst wäre die Prüfung oben wertlos).
+        let diff = (&want_ref - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(diff > 1e-3, "Referenz ohne Wirkung ({diff})");
+        Ok(())
+    }
+
+    #[test]
+    fn ref_image_prep_caps_and_crops() -> anyhow::Result<()> {
+        // Klein genug: nur auf Vielfache von 16 beschneiden (mittig).
+        let img = image::RgbImage::from_fn(100, 70, |x, y| image::Rgb([x as u8, y as u8, 0]));
+        let p = prepare_ref_image(&img, REF_MAX_PIXELS)?;
+        assert_eq!(p.dimensions(), (96, 64));
+        assert_eq!(p.get_pixel(0, 0).0, [2, 3, 0]);
+        // Zu groß: auf ≤ max_pixels verkleinern, Seitenverhältnis bleibt.
+        let big = image::RgbImage::new(4000, 3000);
+        let p = prepare_ref_image(&big, REF_MAX_PIXELS)?;
+        let (w, h) = p.dimensions();
+        assert!(w as u64 * h as u64 <= REF_MAX_PIXELS && w % 16 == 0 && h % 16 == 0);
+        assert!((w as f64 / h as f64 - 4.0 / 3.0).abs() < 0.03, "{w}×{h}");
+        assert!(prepare_ref_image(&image::RgbImage::new(40, 200), REF_MAX_PIXELS).is_err());
+        let t = image_to_tensor(&image::RgbImage::from_pixel(
+            16,
+            32,
+            image::Rgb([255, 0, 128]),
+        ))?;
+        assert_eq!(t.dims(), &[1, 3, 32, 16]);
+        let v = t.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!((v[0], v[16 * 32]), (1.0, -1.0));
         Ok(())
     }
 

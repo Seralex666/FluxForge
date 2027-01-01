@@ -215,7 +215,20 @@ out_tok = forward(tokens, x_ids, t, ctx, ctx_ids)  # (6, 128)
 out128 = out_tok.T.reshape(128, hp, wp)
 out = out128.reshape(32, 2, 2, hp, wp).transpose(0, 3, 1, 4, 2).reshape(32, 4, 6)
 
+# Mit Referenzbild (sampling.py `encode_image_refs` + `denoise`): Referenz-Tokens
+# (128, 2, 2) → "(h w) c" mit ids (10, h, w, 0) hinter die Bild-Tokens, Ausgabe nur
+# für die ersten hp·wp Tokens.
+ref128 = rng.standard_normal((128, 2, 2)).astype(np.float32)
+ref_tokens = ref128.reshape(128, 4).T
+ref_ids = np.array([[10, h, w, 0] for h in range(2) for w in range(2)], np.float32)
+out_ref_tok = forward(
+    np.concatenate([tokens, ref_tokens], 0), np.concatenate([x_ids, ref_ids], 0), t, ctx, ctx_ids
+)[: hp * wp]
+out_ref = out_ref_tok.T.reshape(128, hp, wp).reshape(32, 2, 2, hp, wp).transpose(0, 3, 1, 4, 2).reshape(32, 4, 6)
+
 data = dict(W)
+data["test.ref"] = ref128[None]
+data["test.out_ref"] = out_ref[None]
 data["test.x"] = lat[None]
 data["test.ctx"] = ctx[None]
 data["test.t"] = np.array([t], np.float32)

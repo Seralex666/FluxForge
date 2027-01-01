@@ -87,6 +87,28 @@ kurz auf die Karte kopiert (etwa 0,1 s je GB und Schritt).\n\
 1024 MB (Standard) reicht für Windows-Desktop und Browser · mehr bei Videos/Spielen nebenbei ·\n\
 weniger = etwas schneller, aber riskanter. Eine Änderung lädt FLUX beim nächsten Bild neu.";
 
+pub const REFERENCE: &str = "Nur FLUX.2 Klein: ein Bild, an dem sich das neue Bild orientiert.\n\
+Der Prompt sagt, was damit passieren soll – z. B. „mach daraus ein Aquarell“,\n\
+„dieselbe Person am Strand“, „ersetze den Hintergrund durch einen Wald“.\n\
+Anders als Img2Img wird das Bild nicht verrauscht: FLUX.2 „sieht“ die Referenz in jedem\n\
+Schritt als zusätzliche Bild-Tokens (wie bei Black Forest Labs). Ausgabegröße und\n\
+Seitenverhältnis bleiben die eingestellten.\n\
+Kosten: das Referenzbild wird einmal mit der VAE kodiert (bleibt gemerkt, solange es\n\
+dasselbe ist); jeder Schritt rechnet mit mehr Tokens, bei 1 MP Referenz und 1 MP\n\
+Ausgabe etwa doppelt so lange.";
+
+pub const REFERENCE_PICK: &str = "Referenzbild wählen (PNG, JPG, WebP).\n\
+Du kannst ein Bild auch direkt auf diesen Abschnitt ziehen.";
+
+pub const REFERENCE_ASPECT: &str =
+    "Breite/Höhe auf das Seitenverhältnis des Referenzbilds setzen\n\
+(Megapixel bleiben). Sinnvoll, wenn das Bild „dasselbe, nur anders“ werden soll.";
+
+pub const REFERENCE_SIZE: &str =
+    "Größe, mit der FLUX.2 die Referenz sieht: höchstens 1 Megapixel\n\
+(größere Bilder werden verkleinert) und mittig auf Vielfache von 16 beschnitten.\n\
+Jeder 16×16-Block ist ein Token, der in jedem Schritt mitgerechnet wird.";
+
 pub const CAPTION_IMAGE: &str = "Bild für die Beschreibung wählen (PNG, JPG, WebP).\n\
 Du kannst ein Bild auch direkt auf diesen Abschnitt ziehen.";
 

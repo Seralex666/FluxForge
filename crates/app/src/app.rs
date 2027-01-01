@@ -29,6 +29,13 @@ struct CaptionSource {
     tex: TextureHandle,
 }
 
+/// Referenzbild für FLUX.2 (Bild + Vorschau-Textur).
+struct RefSource {
+    name: String,
+    image: std::sync::Arc<RgbImage>,
+    tex: TextureHandle,
+}
+
 struct GalleryItem {
     tex: TextureHandle,
     image: RgbImage,
@@ -83,6 +90,10 @@ pub struct App {
     caption_busy: Option<Instant>,
     /// Bereich des Bild-→-Prompt-Abschnitts (für Drag & Drop).
     caption_rect: Option<egui::Rect>,
+    /// Referenzbild für FLUX.2 (wird mit jedem Auftrag geschickt, solange gesetzt).
+    reference: Option<RefSource>,
+    /// Bereich des Referenzbild-Abschnitts (für Drag & Drop).
+    reference_rect: Option<egui::Rect>,
     /// Fenster „Modelle herunterladen“.
     show_downloads: bool,
     /// Im Download-Fenster angehakte Modelle.
@@ -175,6 +186,8 @@ impl App {
             caption_text: String::new(),
             caption_busy: None,
             caption_rect: None,
+            reference: None,
+            reference_rect: None,
             cfg,
             cfg_path,
         }
@@ -267,6 +280,13 @@ impl App {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
         extra.model_name = Some(model_name.clone());
+        let references: Vec<_> = match (&self.reference, p.model.is_flux2()) {
+            (Some(r), true) => {
+                extra.reference = Some(r.name.clone());
+                vec![r.image.clone()]
+            }
+            _ => Vec::new(),
+        };
         self.job = Some(RunningJob {
             params: p.clone(),
             clean_prompt: parsed.text.clone(),
@@ -282,6 +302,7 @@ impl App {
             prompt: parsed.text,
             params: p,
             loras: specs,
+            references,
         }));
     }
 
@@ -443,6 +464,17 @@ impl App {
             }
             return;
         }
+        // Über dem Referenzbild-Abschnitt (FLUX.2): als Referenz verwenden.
+        let over_ref = match (self.reference_rect, ctx.input(|i| i.pointer.hover_pos())) {
+            (Some(r), Some(pos)) => r.contains(pos),
+            _ => false,
+        };
+        if over_ref {
+            if let Some(p) = dropped.first() {
+                self.load_reference(ctx, p);
+            }
+            return;
+        }
         for p in dropped {
             match imageio::read_png_infotext(&p) {
                 Ok(Some(t)) => {
@@ -460,19 +492,124 @@ impl App {
     }
 
     fn set_caption_image(&mut self, ctx: &egui::Context, name: String, image: RgbImage) {
-        // Vorschau klein halten (Textur), das Modell bekommt das volle Bild.
-        let thumb = image::imageops::thumbnail(
-            &image,
-            image.width().min(384),
-            ((image.height() as u64 * image.width().min(384) as u64) / image.width().max(1) as u64)
-                .max(1) as u32,
-        );
-        let ci = ColorImage::from_rgb(
-            [thumb.width() as usize, thumb.height() as usize],
-            thumb.as_raw(),
-        );
-        let tex = ctx.load_texture("caption-src", ci, TextureOptions::LINEAR);
+        let tex = thumb_texture(ctx, "caption-src", &image);
         self.caption_src = Some(CaptionSource { name, image, tex });
+    }
+
+    fn set_reference(&mut self, ctx: &egui::Context, name: String, image: RgbImage) {
+        let (w, h) = image.dimensions();
+        if w < 64 || h < 64 || w > 8 * h || h > 8 * w {
+            self.error = Some(format!(
+                "Referenzbild {name}: {w}×{h} geht nicht (mindestens 64 px je Seite, höchstens 8:1)"
+            ));
+            return;
+        }
+        let tex = thumb_texture(ctx, "reference", &image);
+        self.reference = Some(RefSource {
+            name,
+            image: std::sync::Arc::new(image),
+            tex,
+        });
+    }
+
+    fn load_reference(&mut self, ctx: &egui::Context, p: &Path) {
+        match image::open(p) {
+            Ok(img) => {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.set_reference(ctx, name, img.to_rgb8());
+            }
+            Err(e) => self.error = Some(format!("{}: {e}", p.display())),
+        }
+    }
+
+    /// Abschnitt „Referenzbild“ im Prompt-Tab (nur FLUX.2).
+    fn ui_reference(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let resp = ui.scope(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Referenzbild").strong())
+                    .on_hover_text(help::REFERENCE);
+                ui.label(RichText::new("optional").small().weak());
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("📂 Bild wählen…")
+                    .on_hover_text(help::REFERENCE_PICK)
+                    .clicked()
+                {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Bilder", &["png", "jpg", "jpeg", "webp", "bmp"])
+                        .pick_file()
+                    {
+                        self.load_reference(&ctx, &p);
+                    }
+                }
+                let sel = self.selected.and_then(|i| self.gallery.get(i));
+                if ui
+                    .add_enabled(sel.is_some(), egui::Button::new("⬇ Galeriebild"))
+                    .on_hover_text("Das in der Mitte ausgewählte Bild als Referenz nehmen – zum Weiterbearbeiten")
+                    .clicked()
+                {
+                    if let Some(it) = sel {
+                        let (name, img) = (format!("Galeriebild (Seed {})", it.seed), it.image.clone());
+                        self.set_reference(&ctx, name, img);
+                    }
+                }
+                if self.reference.is_some() {
+                    if ui
+                        .button("▭ Seitenverhältnis")
+                        .on_hover_text(help::REFERENCE_ASPECT)
+                        .clicked()
+                    {
+                        if let Some(r) = &self.reference {
+                            let (rw, rh) = r.image.dimensions();
+                            let mp = self.megapixels;
+                            let p = self.params();
+                            (p.width, p.height) =
+                                aspect::rescale(rw, rh, mp, limits::SIZE_MIN, limits::SIZE_MAX);
+                        }
+                    }
+                    if ui.button("✖ Entfernen").on_hover_text("Ohne Referenzbild rechnen").clicked() {
+                        self.reference = None;
+                    }
+                }
+            });
+            match &self.reference {
+                Some(r) => {
+                    let size = r.tex.size_vec2();
+                    let scale = (ui.available_width() / size.x).min(220.0 / size.y).min(1.0);
+                    ui.image((r.tex.id(), size * scale));
+                    let (w, h) = r.image.dimensions();
+                    let (uw, uh) = ref_used_size(w, h);
+                    let used = if (uw, uh) == (w, h) {
+                        format!("{w}×{h}")
+                    } else {
+                        format!("{w}×{h} → {uw}×{uh}")
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {used} · +{} Tokens je Schritt",
+                            r.name,
+                            (uw / 16) * (uh / 16)
+                        ))
+                        .small()
+                        .weak(),
+                    )
+                    .on_hover_text(help::REFERENCE_SIZE);
+                }
+                None => {
+                    ui.label(
+                        RichText::new("Bild wählen oder hierher ziehen – der Prompt sagt dann, was daraus werden soll.")
+                            .small()
+                            .weak(),
+                    );
+                }
+            }
+        });
+        self.reference_rect = Some(resp.response.rect);
     }
 
     fn load_caption_image(&mut self, ctx: &egui::Context, p: &Path) {
@@ -861,6 +998,7 @@ impl App {
 
         let tab = self.cfg.ui.tab;
         self.caption_rect = None;
+        self.reference_rect = None;
         let out = egui::ScrollArea::vertical()
             .id_salt(("side", tab as u8))
             .auto_shrink([false, false])
@@ -986,6 +1124,11 @@ impl App {
                 }),
         );
         ui.separator();
+
+        if self.cfg.last_params.model.is_flux2() {
+            self.ui_reference(ui);
+            ui.separator();
+        }
 
         self.ui_size(ui);
         ui.separator();
@@ -2633,6 +2776,35 @@ fn open_path(p: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(p).spawn();
 }
 
+/// Vorschau-Textur (höchstens 384 px breit); das Modell bekommt das volle Bild.
+fn thumb_texture(ctx: &egui::Context, id: &str, image: &RgbImage) -> TextureHandle {
+    let tw = image.width().min(384);
+    let th = ((image.height() as u64 * tw as u64) / image.width().max(1) as u64).max(1) as u32;
+    let thumb = image::imageops::thumbnail(image, tw, th);
+    let ci = ColorImage::from_rgb(
+        [thumb.width() as usize, thumb.height() as usize],
+        thumb.as_raw(),
+    );
+    ctx.load_texture(id, ci, TextureOptions::LINEAR)
+}
+
+/// Größe, mit der FLUX.2 das Referenzbild sieht (wie `flux2::prepare_ref_image`: höchstens
+/// 1 MP, auf Vielfache von 16 beschnitten).
+fn ref_used_size(w: u32, h: u32) -> (u32, u32) {
+    let max = fluxforge_engine::flux2::REF_MAX_PIXELS;
+    let px = w as u64 * h as u64;
+    let (w, h) = if px > max {
+        let s = (max as f64 / px as f64).sqrt();
+        (
+            ((w as f64 * s) as u32).max(16),
+            ((h as f64 * s) as u32).max(16),
+        )
+    } else {
+        (w, h)
+    };
+    (w / 16 * 16, h / 16 * 16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2654,5 +2826,25 @@ mod tests {
             "cat <lora:a:0.7> dog <lora:b:0.5>"
         );
         assert_eq!(remove_lora(p, "b"), "cat <lora:a:1> dog");
+    }
+
+    #[test]
+    fn ref_size_matches_engine() {
+        for (w, h) in [
+            (100, 70),
+            (4000, 3000),
+            (1024, 1024),
+            (1920, 1080),
+            (333, 2000),
+        ] {
+            let img = RgbImage::new(w, h);
+            let got = fluxforge_engine::flux2::prepare_ref_image(
+                &img,
+                fluxforge_engine::flux2::REF_MAX_PIXELS,
+            )
+            .unwrap()
+            .dimensions();
+            assert_eq!(ref_used_size(w, h), got, "{w}×{h}");
+        }
     }
 }
